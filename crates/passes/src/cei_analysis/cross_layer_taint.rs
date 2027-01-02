@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with the Leo library. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::{CompilerState, errors::cei_analyzer};
+use crate::{CompilerState, common::function_effects::peel_assign_root, errors::cei_analyzer};
 
 use leo_ast::*;
 use leo_errors::Formatted;
@@ -307,18 +307,10 @@ impl CrossLayerTaintVisitor<'_> {
             Statement::Assign(assign) => {
                 self.check_expression_for_taint(&assign.place);
                 self.check_expression_for_taint(&assign.value);
-                // Propagate taint within the finalize block,
-                // including implicit taint from enclosing tainted branch conditions.
-                if let Expression::Path(path) = &assign.place
-                    && let Some(sym) = path.try_local_symbol()
-                {
-                    let rhs_taint = self.collect_taint_with_implicit(&assign.value);
-                    if rhs_taint.is_tainted() {
-                        self.taint_map.insert(sym, rhs_taint);
-                    } else {
-                        self.taint_map.swap_remove(&sym);
-                    }
-                }
+                // Propagate taint within the finalize block for both direct and compound
+                // assignments (e.g. `arr[i] = v`, `s.field = v`, `t.0 = v`), including
+                // implicit taint from enclosing tainted branch conditions or loop bounds.
+                self.apply_assignment_taint(&assign.place, &assign.value);
             }
             Statement::Block(block) => self.check_async_block_for_taint(block),
             Statement::Conditional(cond) => {
@@ -374,7 +366,7 @@ impl CrossLayerTaintVisitor<'_> {
             Statement::Iteration(iter) => {
                 self.check_expression_for_taint(&iter.start);
                 self.check_expression_for_taint(&iter.stop);
-                self.check_async_block_for_taint(&iter.block);
+                self.with_loop_taint(iter, |slf| slf.check_async_block_for_taint(&iter.block));
             }
             Statement::Return(ret) => self.check_expression_for_taint(&ret.expression),
         }
@@ -564,19 +556,16 @@ impl AstVisitor for CrossLayerTaintVisitor<'_> {
         if !self.in_transition {
             return;
         }
+        self.apply_assignment_taint(&input.place, &input.value);
+    }
 
-        if let Expression::Path(path) = &input.place
-            && let Some(sym) = path.try_local_symbol()
-        {
-            let rhs_taint = self.collect_taint_with_implicit(&input.value);
-            if rhs_taint.is_tainted() {
-                self.taint_map.insert(sym, rhs_taint);
-            } else {
-                // Clear taint when the variable is reassigned to a clean value
-                // outside any tainted branch.
-                self.taint_map.swap_remove(&sym);
-            }
+    fn visit_iteration(&mut self, input: &IterationStatement) {
+        if !self.in_transition {
+            return;
         }
+        self.visit_expression(&input.start, &Default::default());
+        self.visit_expression(&input.stop, &Default::default());
+        self.with_loop_taint(input, |slf| slf.visit_block(&input.block));
     }
 
     fn visit_conditional(&mut self, input: &ConditionalStatement) {
@@ -626,6 +615,90 @@ impl AstVisitor for CrossLayerTaintVisitor<'_> {
 }
 
 impl CrossLayerTaintVisitor<'_> {
+    /// Collect taint from any index sub-expressions on the LHS of an assignment
+    /// (e.g. `arr[tainted_idx] = 0u64` or `s.inner[tainted_idx] = 0u64`).
+    fn collect_place_index_taint(&self, place: &Expression) -> TaintInfo {
+        let mut taint = TaintInfo::default();
+        self.collect_place_index_taint_recursive(place, &mut taint);
+        taint
+    }
+
+    fn collect_place_index_taint_recursive(&self, place: &Expression, taint: &mut TaintInfo) {
+        match place {
+            Expression::ArrayAccess(access) => {
+                self.collect_place_index_taint_recursive(&access.array, taint);
+                self.collect_taint_recursive(&access.index, taint);
+            }
+            Expression::MemberAccess(access) => {
+                self.collect_place_index_taint_recursive(&access.inner, taint);
+            }
+            Expression::TupleAccess(access) => {
+                self.collect_place_index_taint_recursive(&access.tuple, taint);
+            }
+            _ => {}
+        }
+    }
+
+    /// Update `self.taint_map` for an assignment in either the transition or finalize scope.
+    ///
+    /// - Whole-variable reassignment (`x = rhs`) replaces `x`'s taint (clearing it when clean).
+    /// - Compound place mutation (`arr[i] = rhs`, `s.field = rhs`, `t.0 = rhs`, `arr[i] += rhs`)
+    ///   unions taint into the root local variable and never clears existing taint on other
+    ///   fields or elements.
+    fn apply_assignment_taint(&mut self, place: &Expression, value: &Expression) {
+        let Some(root) = peel_assign_root(place).and_then(|p| p.try_local_symbol()) else {
+            return;
+        };
+
+        let mut rhs_taint = self.collect_taint_with_implicit(value);
+        rhs_taint.merge(&self.collect_place_index_taint(place));
+
+        if matches!(place, Expression::Path(_)) {
+            if rhs_taint.is_tainted() {
+                self.taint_map.insert(root, rhs_taint);
+            } else {
+                // Clear taint when the variable is wholly reassigned to a clean value
+                // outside any tainted branch or loop.
+                self.taint_map.swap_remove(&root);
+            }
+        } else if rhs_taint.is_tainted() {
+            self.taint_map.entry(root).or_default().merge(&rhs_taint);
+        }
+    }
+
+    /// Execute `body` inside a loop with tainted loop bounds propagating into both
+    /// `implicit_taint` and the loop induction variable.
+    fn with_loop_taint(&mut self, iter: &IterationStatement, body: impl FnOnce(&mut Self)) {
+        let mut bound_taint = self.collect_taint(&iter.start);
+        bound_taint.merge(&self.collect_taint(&iter.stop));
+
+        let saved_implicit = self.implicit_taint.clone();
+        self.implicit_taint.merge(&bound_taint);
+
+        let loop_var = iter.variable.name;
+        let saved_var_taint = if bound_taint.is_tainted() {
+            let prev = self.taint_map.get(&loop_var).cloned();
+            self.taint_map.entry(loop_var).or_default().merge(&bound_taint);
+            Some(prev)
+        } else {
+            None
+        };
+
+        body(self);
+
+        if let Some(prev) = saved_var_taint {
+            match prev {
+                Some(info) => {
+                    self.taint_map.insert(loop_var, info);
+                }
+                None => {
+                    self.taint_map.swap_remove(&loop_var);
+                }
+            }
+        }
+        self.implicit_taint = saved_implicit;
+    }
+
     /// Check each argument of an external call for taint and emit warnings.
     fn warn_tainted_call_arguments(&self, arguments: &[Expression], callee_desc: &str, span: leo_span::Span) {
         for arg in arguments {
