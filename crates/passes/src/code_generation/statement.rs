@@ -17,90 +17,66 @@
 use super::*;
 
 use leo_ast::{
-    AssertStatement,
-    AssertVariant,
-    AssignStatement,
-    Block,
-    ConditionalStatement,
-    DefinitionPlace,
-    DefinitionStatement,
-    Expression,
-    ExpressionStatement,
-    IterationStatement,
-    Mode,
-    Output,
-    ReturnStatement,
-    Statement,
-    TypeKind,
-    Variant,
+    AssertStatement, AssertVariant, AssignStatement, Block, ConditionalStatement, DefinitionPlace, DefinitionStatement,
+    Expression, ExpressionStatement, IterationStatement, Mode, Output, ReturnStatement, Statement, TypeKind, Variant,
 };
 
 use indexmap::IndexMap;
 
 impl CodeGeneratingVisitor<'_> {
-    fn visit_statement(&mut self, input: &Statement) -> Vec<AleoStmt> {
+    fn visit_statement_into(&mut self, input: &Statement, out: &mut Vec<AleoStmt>) {
         match input {
-            Statement::Assert(stmt) => self.visit_assert(stmt),
-            Statement::Assign(stmt) => vec![self.visit_assign(stmt)],
-            Statement::Block(stmt) => self.visit_block(stmt),
-            Statement::Conditional(stmt) => self.visit_conditional(stmt),
+            Statement::Assert(stmt) => self.visit_assert_into(stmt, out),
+            Statement::Assign(stmt) => out.push(self.visit_assign(stmt)),
+            Statement::Block(stmt) => self.visit_block_into(stmt, out),
+            Statement::Conditional(stmt) => self.visit_conditional_into(stmt, out),
             Statement::Const(_) => {
                 panic!("`ConstStatement`s should not be in the AST at this phase of compilation.")
             }
-            Statement::Definition(stmt) => self.visit_definition(stmt),
-            Statement::Expression(stmt) => self.visit_expression_statement(stmt),
-            Statement::Iteration(stmt) => vec![self.visit_iteration(stmt)],
-            Statement::Return(stmt) => self.visit_return(stmt),
+            Statement::Definition(stmt) => self.visit_definition_into(stmt, out),
+            Statement::Expression(stmt) => self.visit_expression_statement_into(stmt, out),
+            Statement::Iteration(stmt) => out.push(self.visit_iteration(stmt)),
+            Statement::Return(stmt) => self.visit_return_into(stmt, out),
         }
     }
 
-    fn visit_assert(&mut self, input: &AssertStatement) -> Vec<AleoStmt> {
+    fn visit_assert_into(&mut self, input: &AssertStatement, out: &mut Vec<AleoStmt>) {
         match &input.variant {
             AssertVariant::Assert(expr) => {
-                let (operand, mut instructions) = self.visit_expression(expr);
+                let operand = self.visit_expression_into(expr, out);
                 let operand = operand.expect("Trying to assert an empty expression.");
-                instructions.push(AleoStmt::AssertEq(operand, AleoExpr::Bool(true)));
-                instructions
+                out.push(AleoStmt::AssertEq(operand, AleoExpr::Bool(true)));
             }
             AssertVariant::AssertEq(left, right) => {
-                let (left, left_stmts) = self.visit_expression(left);
-                let (right, right_stmts) = self.visit_expression(right);
-                let mut instructions = left_stmts;
-                instructions.extend(right_stmts);
+                let left = self.visit_expression_into(left, out);
+                let right = self.visit_expression_into(right, out);
                 match (left, right) {
-                    (Some(left), Some(right)) => instructions.push(AleoStmt::AssertEq(left, right)),
+                    (Some(left), Some(right)) => out.push(AleoStmt::AssertEq(left, right)),
                     // Unit == Unit is trivially true; no instruction is needed.
                     (None, None) => {}
                     _ => panic!("Both operands of assert_eq must have the same type."),
                 }
-                instructions
             }
             AssertVariant::AssertNeq(left, right) => {
-                let (left, left_stmts) = self.visit_expression(left);
-                let (right, right_stmts) = self.visit_expression(right);
-                let mut instructions = left_stmts;
-                instructions.extend(right_stmts);
+                let left = self.visit_expression_into(left, out);
+                let right = self.visit_expression_into(right, out);
                 match (left, right) {
-                    (Some(left), Some(right)) => instructions.push(AleoStmt::AssertNeq(left, right)),
+                    (Some(left), Some(right)) => out.push(AleoStmt::AssertNeq(left, right)),
                     // Unit != Unit is trivially false; emit an instruction that always fails.
-                    (None, None) => instructions.push(AleoStmt::AssertEq(AleoExpr::Bool(false), AleoExpr::Bool(true))),
+                    (None, None) => out.push(AleoStmt::AssertEq(AleoExpr::Bool(false), AleoExpr::Bool(true))),
                     _ => panic!("Both operands of assert_neq must have the same type."),
                 }
-                instructions
             }
         }
     }
 
-    fn visit_return(&mut self, input: &ReturnStatement) -> Vec<AleoStmt> {
+    fn visit_return_into(&mut self, input: &ReturnStatement, out: &mut Vec<AleoStmt>) {
         let Some(function) = self.current_function else {
             // Constructors can only return the unit literal.
-            return vec![AleoStmt::BranchEq(
-                AleoExpr::Bool(true),
-                AleoExpr::Bool(true),
-                CONSTRUCTOR_END_LABEL.to_owned(),
-            )];
+            out.push(AleoStmt::BranchEq(AleoExpr::Bool(true), AleoExpr::Bool(true), CONSTRUCTOR_END_LABEL.to_owned()));
+            return;
         };
-        let mut instructions = vec![];
+
         let mut operands: IndexMap<AleoExpr, &Output> = IndexMap::with_capacity(function.output.len());
 
         if let Expression::Tuple(tuple) = &input.expression {
@@ -110,15 +86,12 @@ impl CodeGeneratingVisitor<'_> {
             assert_eq!(tuple.elements.len(), outputs.len());
 
             for (expr, output) in tuple.elements.iter().zip_eq(outputs) {
-                let (operand, op_instructions) = self.visit_expression(expr);
-                instructions.extend(op_instructions);
-                if let Some(operand) = operand {
+                if let Some(operand) = self.visit_expression_into(expr, out) {
                     if self.internal_record_inputs.contains(&operand) || operands.contains_key(&operand) {
                         // We can't output an internal record we received as input.
                         // We also can't output the same value twice.
                         // Either way, clone it.
-                        let (new_operand, new_instr) = self.clone_register(&operand, output.type_.kind());
-                        instructions.extend(new_instr);
+                        let new_operand = self.clone_register_into(&operand, output.type_.kind(), out);
                         operands.insert(new_operand, output);
                     } else {
                         operands.insert(operand, output);
@@ -127,31 +100,29 @@ impl CodeGeneratingVisitor<'_> {
             }
         } else {
             // Not a tuple - only one output.
-            let (operand, op_instructions) = self.visit_expression(&input.expression);
-            if let Some(operand) = operand {
+            if let Some(operand) = self.visit_expression_into(&input.expression, out) {
                 let output = &function.output[0];
 
                 if self.internal_record_inputs.contains(&operand) {
                     // We can't output an internal record we received as input.
-                    let (new_operand, new_instr) = self.clone_register(&operand, &function.output_type);
-                    instructions.extend(new_instr);
+                    let new_operand = self.clone_register_into(&operand, &function.output_type, out);
                     operands.insert(new_operand, output);
                 } else {
-                    instructions = op_instructions;
                     operands.insert(operand, output);
                 }
             }
         }
 
-        for (operand, output) in operands.iter() {
+        out.reserve(operands.len());
+        for (operand, output) in operands {
             let visibility = match (self.variant.unwrap(), output.mode) {
                 (Variant::EntryPoint, Mode::None) => Some(AleoVisibility::Private),
                 (Variant::View, Mode::None) => Some(AleoVisibility::Public),
                 (_, mode) => AleoVisibility::maybe_from(mode),
             };
             if let TypeKind::Future(_) = output.type_.kind() {
-                instructions.push(AleoStmt::Output(
-                    operand.clone(),
+                out.push(AleoStmt::Output(
+                    operand,
                     AleoType::Future {
                         name: function.identifier.to_string(),
                         program: self.program_id.unwrap().as_symbol().to_string(),
@@ -159,32 +130,28 @@ impl CodeGeneratingVisitor<'_> {
                     None,
                 ));
             } else if matches!(output.type_.kind(), TypeKind::DynRecord) {
-                instructions.push(AleoStmt::Output(operand.clone(), AleoType::DynamicRecord, None));
+                out.push(AleoStmt::Output(operand, AleoType::DynamicRecord, None));
             } else if output.type_.kind().is_empty() {
                 // do nothing
             } else {
                 let (output_type, output_viz) = self.visit_type_with_visibility(output.type_.kind(), visibility);
-                instructions.push(AleoStmt::Output(operand.clone(), output_type, output_viz));
+                out.push(AleoStmt::Output(operand, output_type, output_viz));
             }
         }
-
-        instructions
     }
 
-    fn visit_definition(&mut self, input: &DefinitionStatement) -> Vec<AleoStmt> {
+    fn visit_definition_into(&mut self, input: &DefinitionStatement, out: &mut Vec<AleoStmt>) {
         match (&input.place, &input.value) {
             (DefinitionPlace::Single(identifier), _) => {
-                let (operand, expression_instructions) = self.visit_expression(&input.value);
-                if let Some(operand) = operand {
+                if let Some(operand) = self.visit_expression_into(&input.value, out) {
                     self.variable_mapping.insert(identifier.name, operand);
                 }
-                expression_instructions
             }
             (
                 DefinitionPlace::Multiple(identifiers),
                 Expression::Call(_) | Expression::DynamicOp(_) | Expression::Intrinsic(_),
             ) => {
-                let (operand, expression_instructions) = self.visit_expression(&input.value);
+                let operand = self.visit_expression_into(&input.value, out);
                 let Some(AleoExpr::Tuple(elems)) = operand else {
                     panic!("Definition with multiple identifiers should yield a tuple")
                 };
@@ -192,21 +159,20 @@ impl CodeGeneratingVisitor<'_> {
                 for (identifier, operand) in identifiers.iter().zip_eq(elems.iter()) {
                     self.variable_mapping.insert(identifier.name, operand.clone());
                 }
-                expression_instructions
             }
             _ => panic!("Previous passes should have ensured that a definition with multiple identifiers is a `Call`."),
         }
     }
 
-    fn visit_expression_statement(&mut self, input: &ExpressionStatement) -> Vec<AleoStmt> {
-        self.visit_expression(&input.expression).1
+    fn visit_expression_statement_into(&mut self, input: &ExpressionStatement, out: &mut Vec<AleoStmt>) {
+        let _ = self.visit_expression_into(&input.expression, out);
     }
 
     fn visit_assign(&mut self, _input: &AssignStatement) -> AleoStmt {
         panic!("AssignStatement's should not exist in SSA form.")
     }
 
-    fn visit_conditional(&mut self, _input: &ConditionalStatement) -> Vec<AleoStmt> {
+    fn visit_conditional_into(&mut self, _input: &ConditionalStatement, out: &mut Vec<AleoStmt>) {
         // Note that this unwrap is safe because we set the variant before traversing the function.
         if !self.variant.unwrap().is_finalize() {
             panic!("`ConditionalStatement`s should not be in the AST at this phase of compilation.")
@@ -232,36 +198,30 @@ impl CodeGeneratingVisitor<'_> {
             self.conditional_depth += 1;
 
             // Create a `branch` instruction.
-            let (condition, mut instructions) = self.visit_expression(&_input.condition);
+            let condition = self.visit_expression_into(&_input.condition, out);
             let condition = condition.expect("Trying to branch on an empty expression");
-            instructions.push(AleoStmt::BranchEq(condition, AleoExpr::Bool(false), end_then_label.clone()));
+            out.push(AleoStmt::BranchEq(condition, AleoExpr::Bool(false), end_then_label.clone()));
 
             // Visit the `then` block.
-            instructions.extend(self.visit_block(&_input.then));
+            self.visit_block_into(&_input.then, out);
             // If the `otherwise` block is present, add a branch instruction to jump to the end of the `otherwise` block.
             if has_otherwise {
-                instructions.push(AleoStmt::BranchEq(
-                    AleoExpr::Bool(true),
-                    AleoExpr::Bool(true),
-                    end_otherwise_label.clone(),
-                ));
+                out.push(AleoStmt::BranchEq(AleoExpr::Bool(true), AleoExpr::Bool(true), end_otherwise_label.clone()));
             }
 
             // Add a label for the end of the `then` block.
-            instructions.push(AleoStmt::Position(end_then_label));
+            out.push(AleoStmt::Position(end_then_label));
 
             // Visit the `otherwise` block.
             if let Some(else_block) = &_input.otherwise {
                 // Visit the `otherwise` block.
-                instructions.extend(self.visit_statement(else_block));
+                self.visit_statement_into(else_block, out);
                 // Add a label for the end of the `otherwise` block.
-                instructions.push(AleoStmt::Position(end_otherwise_label));
+                out.push(AleoStmt::Position(end_otherwise_label));
             }
 
             // Decrement the conditional depth.
             self.conditional_depth -= 1;
-
-            instructions
         }
     }
 
@@ -270,7 +230,15 @@ impl CodeGeneratingVisitor<'_> {
     }
 
     pub(crate) fn visit_block(&mut self, input: &Block) -> Vec<AleoStmt> {
-        // For each statement in the block, visit it and add its instructions to the list.
-        input.statements.iter().flat_map(|stmt| self.visit_statement(stmt)).collect()
+        let mut statements = Vec::with_capacity(input.statements.len().saturating_mul(4));
+        self.visit_block_into(input, &mut statements);
+        statements
+    }
+
+    fn visit_block_into(&mut self, input: &Block, out: &mut Vec<AleoStmt>) {
+        out.reserve(input.statements.len().saturating_mul(2));
+        for stmt in &input.statements {
+            self.visit_statement_into(stmt, out);
+        }
     }
 }
