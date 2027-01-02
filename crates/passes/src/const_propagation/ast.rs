@@ -34,7 +34,11 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
 
     /* Types */
     fn reconstruct_array_type(&mut self, input: leo_ast::ArrayType) -> (leo_ast::TypeKind, Self::AdditionalOutput) {
+        let was_literal = matches!(*input.length, Expression::Literal(_));
         let (length, opt_value) = self.reconstruct_expression(*input.length, &());
+        if !was_literal && opt_value.is_some() {
+            self.changed = true;
+        }
 
         // If we can't evaluate this array length, keep track of it for error reporting later
         if opt_value.is_none() {
@@ -126,8 +130,14 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
 
         if self.fold_const_initializer_ternaries {
             match cond_bool {
-                Some(true) => return self.reconstruct_expression(input.if_true, &()),
-                Some(false) => return self.reconstruct_expression(input.if_false, &()),
+                Some(true) => {
+                    self.changed = true;
+                    return self.reconstruct_expression(input.if_true, &());
+                }
+                Some(false) => {
+                    self.changed = true;
+                    return self.reconstruct_expression(input.if_false, &());
+                }
                 _ => {}
             }
         }
@@ -136,8 +146,14 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
         let (if_false, if_false_value) = self.reconstruct_expression(input.if_false, &());
 
         match cond_bool {
-            Some(true) if expression_can_be_discarded(&if_false, self.state) => (if_true, if_true_value),
-            Some(false) if expression_can_be_discarded(&if_true, self.state) => (if_false, if_false_value),
+            Some(true) if expression_can_be_discarded(&if_false, self.state) => {
+                self.changed = true;
+                (if_true, if_true_value)
+            }
+            Some(false) if expression_can_be_discarded(&if_true, self.state) => {
+                self.changed = true;
+                (if_false, if_false_value)
+            }
             _ => (TernaryExpression { condition: cond, if_true, if_false, ..input }.into(), None),
         }
     }
@@ -151,7 +167,11 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
         let id = input.id();
         let array_id = input.array.id();
         let (array, array_opt) = self.reconstruct_expression(input.array, &());
+        let index_was_literal = matches!(input.index, Expression::Literal(_));
         let (index, index_opt) = self.reconstruct_expression(input.index, &());
+        if !index_was_literal && index_opt.is_some() {
+            self.changed = true;
+        }
         if let Some(index_value) = index_opt {
             // We can perform compile time bounds checking.
 
@@ -180,6 +200,7 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
                         .expect("We already checked bounds.");
                     let expr = self.value_to_expression(&result_value, span, id).expect(VALUE_ERROR);
                     let value = result_value.with_projection_type(&expr);
+                    self.changed = true;
                     return (expr, Some(value));
                 }
             }
@@ -262,8 +283,12 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
         input: leo_ast::RepeatExpression,
         _additional: &(),
     ) -> (Expression, Self::AdditionalOutput) {
+        let count_was_literal = matches!(input.count, Expression::Literal(_));
         let (expr, expr_value) = self.reconstruct_expression(input.expr.clone(), &());
         let (count, count_value) = self.reconstruct_expression(input.count.clone(), &());
+        if !count_was_literal && count_value.is_some() {
+            self.changed = true;
+        }
 
         if count_value.is_none() {
             self.repeat_count_not_evaluated = Some(count.span());
@@ -540,9 +565,11 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
         &mut self,
         mut conditional: ConditionalStatement,
     ) -> (Statement, Self::AdditionalOutput) {
+        conditional.condition = self.reconstruct_expression(conditional.condition, &()).0;
         if let Expression::Literal(lit) = &conditional.condition
             && let LiteralVariant::Boolean(cond_lit) = lit.variant
         {
+            self.changed = true;
             if cond_lit {
                 return (Statement::Block(self.reconstruct_block(conditional.then).0), None);
             } else if let Some(otherwise) = conditional.otherwise {
@@ -552,7 +579,6 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
             }
         }
 
-        conditional.condition = self.reconstruct_expression(conditional.condition, &()).0;
         conditional.then = self.reconstruct_block(conditional.then).0;
         if let Some(otherwise) = conditional.otherwise {
             let otherwise = self.reconstruct_statement(*otherwise).0;
@@ -560,7 +586,12 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
             // Inside a block's statement list such a statement is removed, but as an `otherwise` it would
             // stay in the tree, and two of them under different parents collide on scope 0 when path
             // resolution re-runs. Drop the branch instead: it does nothing.
-            conditional.otherwise = if otherwise.is_removable() { None } else { Some(Box::new(otherwise)) };
+            if otherwise.is_removable() {
+                self.changed = true;
+                conditional.otherwise = None;
+            } else {
+                conditional.otherwise = Some(Box::new(otherwise));
+            }
         }
 
         (Statement::Conditional(conditional), None)
@@ -618,11 +649,15 @@ impl AstReconstructor for ConstPropagationVisitor<'_> {
         &mut self,
         mut input: ExpressionStatement,
     ) -> (Statement, Self::AdditionalOutput) {
+        let was_unit = matches!(input.expression, Expression::Unit(..));
         input.expression = self.reconstruct_expression(input.expression, &()).0;
 
         if matches!(&input.expression, Expression::Unit(..) | Expression::Literal(..)) {
             // We were able to evaluate this at compile time, but we need to get rid of this statement as
             // we can't have expression statements that aren't calls.
+            if !was_unit {
+                self.changed = true;
+            }
             (Statement::dummy(), Default::default())
         } else {
             (input.into(), Default::default())

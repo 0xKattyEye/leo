@@ -58,13 +58,7 @@
 //! as structs with `is_some` and `val` fields.
 
 use crate::{
-    GlobalItemsCollection,
-    GlobalVarsCollection,
-    Pass,
-    PathResolution,
-    SymbolTable,
-    TypeChecking,
-    TypeCheckingInput,
+    GlobalItemsCollection, GlobalVarsCollection, Pass, PathResolution, SymbolTable, TypeChecking, TypeCheckingInput,
 };
 
 use leo_ast::{ArrayType, Ast, CompositeType, TypeKind, UnitReconstructor as _};
@@ -90,6 +84,17 @@ impl Pass for OptionLowering {
     const NAME: &str = "OptionLowering";
 
     fn do_pass(input: TypeCheckingInput, state: &mut crate::CompilerState) -> Result<Self::Output> {
+        // Fast path: if no optional types, `none` literals, or optional intrinsics exist
+        // anywhere in the program or its stubs, option lowering is an identity on both the
+        // AST and symbol table. Skip cloning the AST and rebuilding/re-typechecking the
+        // symbol table.
+        if let Ast::Program(program) = &state.ast
+            && !program::program_contains_optional(program)
+        {
+            state.handler.last_err()?;
+            return Ok(());
+        }
+
         let ast = std::mem::take(&mut state.ast);
         let mut visitor = OptionLoweringVisitor {
             state,

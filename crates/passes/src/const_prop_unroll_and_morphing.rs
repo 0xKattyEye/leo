@@ -15,18 +15,8 @@
 // along with the Leo library. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::{
-    CheckInterfaces,
-    CompilerState,
-    ConstPropagation,
-    GlobalItemsCollection,
-    GlobalVarsCollection,
-    Monomorphization,
-    Pass,
-    PathResolution,
-    RemoveUnreachable,
-    TypeChecking,
-    TypeCheckingInput,
-    Unrolling,
+    CheckInterfaces, CompilerState, ConstPropagation, GlobalItemsCollection, GlobalVarsCollection, Monomorphization,
+    Pass, PathResolution, RemoveUnreachable, TypeChecking, TypeCheckingInput, Unrolling,
 };
 
 use crate::errors::compiler as compiler_error_fns;
@@ -60,25 +50,39 @@ impl Pass for ConstPropUnrollAndMorphing {
             let monomorphization_output = Monomorphization::do_pass((), state)?;
             legacy_interface_structs.extend(monomorphization_output.legacy_interface_structs);
 
-            // Clear the symbol table and create it again. This is important because after all the passes above run, the
-            // program may have changed significantly (new functions may have been added, some functions may have been
-            // deleted, etc.) We do want to retain evaluated consts, so that const propagation can tell when it has evaluated a new one.
-            state.symbol_table.reset_but_consts();
-            GlobalVarsCollection::do_pass((), state)?;
-            PathResolution::do_pass((), state)?;
-            GlobalItemsCollection::do_pass((), state)?;
+            // Monomorphization strips un-instantiated generic templates from the AST even when
+            // `monomorphization_output.changed` is false; rebuild the symbol table and re-run
+            // type checking if any unresolved generics remain so diagnostic behavior is preserved.
+            let has_unresolved_generics = !monomorphization_output.unresolved_calls.is_empty()
+                || !monomorphization_output.unresolved_composite_exprs.is_empty()
+                || !monomorphization_output.unresolved_composite_types.is_empty();
 
-            // Now run the type checker again to validate and infer types. Again, this is important because the program
-            // may have changed significantly after the passes above.
-            TypeChecking::do_pass(input.clone(), state)?;
+            if const_prop_output.changed
+                || loop_unroll_output.loop_unrolled
+                || monomorphization_output.changed
+                || remove_unreachable_output.changed
+                || has_unresolved_generics
+            {
+                // Clear the symbol table and create it again. This is important because after all the passes above run, the
+                // program may have changed significantly (new functions may have been added, some functions may have been
+                // deleted, etc.) We do want to retain evaluated consts, so that const propagation can tell when it has evaluated a new one.
+                state.symbol_table.reset_but_consts();
+                GlobalVarsCollection::do_pass((), state)?;
+                PathResolution::do_pass((), state)?;
+                GlobalItemsCollection::do_pass((), state)?;
+
+                // Now run the type checker again to validate and infer types. Again, this is important because the program
+                // may have changed significantly after the passes above.
+                TypeChecking::do_pass(input.clone(), state)?;
+            }
 
             if !const_prop_output.changed
                 && !loop_unroll_output.loop_unrolled
                 && !monomorphization_output.changed
                 && !remove_unreachable_output.changed
             {
-                // We've reached a fixed point. Verify interface conformance now that const propagation,
-                // loop unrolling, and monomorphization have fully converged.
+                // We've reached a fixed point without any AST or symbol-table changes in this
+                // iteration. Verify interface conformance and report any unresolved diagnostics.
                 CheckInterfaces::do_pass((), state)?;
 
                 // See if we have any errors.

@@ -113,17 +113,18 @@ impl AstReconstructor for RemoveUnreachableVisitor<'_> {
 
     fn reconstruct_block(&mut self, input: Block) -> (Block, Self::AdditionalOutput) {
         // Produce every reconstructed statement until you see an unconditional return
-        // including the return itself
-        let statements_with_first_return_only = input
-            .statements
-            .into_iter()
-            .scan(false, |return_seen, s| {
-                let stmt = self.reconstruct_statement(s).0;
-                let res = (!*return_seen).then_some(stmt);
-                *return_seen |= self.has_return;
-                res
-            })
-            .collect();
+        // including the return itself.
+        let mut return_seen = false;
+        let mut statements_with_first_return_only = Vec::with_capacity(input.statements.len());
+        for s in input.statements {
+            if return_seen {
+                self.changed = true;
+                continue;
+            }
+            let stmt = self.reconstruct_statement(s).0;
+            return_seen |= self.has_return;
+            statements_with_first_return_only.push(stmt);
+        }
         (Block { statements: statements_with_first_return_only, span: input.span, id: input.id }, Default::default())
     }
 
