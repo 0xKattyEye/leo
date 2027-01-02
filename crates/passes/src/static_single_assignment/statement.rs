@@ -15,88 +15,61 @@
 // along with the Leo library. If not, see <https://www.gnu.org/licenses/>.
 
 use super::SsaFormingVisitor;
-use crate::RenameTable;
+use crate::ScopeSnapshot;
 
 use leo_ast::{
-    AssertStatement,
-    AssertVariant,
-    AssignStatement,
-    Block,
-    ConditionalStatement,
-    ConstDeclaration,
-    DefinitionPlace,
-    DefinitionStatement,
-    Expression,
-    ExpressionConsumer,
-    ExpressionStatement,
-    Identifier,
-    IterationStatement,
-    Node,
-    Path,
-    ReturnStatement,
-    Statement,
-    StatementConsumer,
-    TernaryExpression,
-    TypeKind,
+    AssertStatement, AssertVariant, AssignStatement, Block, ConditionalStatement, ConstDeclaration, DefinitionPlace,
+    DefinitionStatement, Expression, ExpressionStatement, Identifier, IterationStatement, Node, Path, ReturnStatement,
+    Statement, StatementConsumer, TernaryExpression, TypeKind,
 };
 use leo_span::Symbol;
 
-use indexmap::IndexSet;
-
-impl StatementConsumer for SsaFormingVisitor<'_> {
-    type Output = Vec<Statement>;
-
-    /// Consumes the expressions in an `AssertStatement`, returning the list of simplified statements.
-    fn consume_assert(&mut self, input: AssertStatement) -> Self::Output {
-        let (variant, mut statements) = match input.variant {
-            AssertVariant::Assert(expr) => {
-                let (expr, statements) = self.consume_expression_and_define(expr);
-                (AssertVariant::Assert(expr), statements)
+impl SsaFormingVisitor<'_> {
+    /// Consumes a single statement and appends all lowered statements directly into `out`.
+    pub(crate) fn consume_statement_into(&mut self, input: Statement, out: &mut Vec<Statement>) {
+        match input {
+            Statement::Assert(stmt) => self.consume_assert_into(stmt, out),
+            Statement::Assign(stmt) => self.consume_assign_into(*stmt, out),
+            Statement::Block(stmt) => self.consume_block_into(stmt, out),
+            Statement::Conditional(stmt) => self.consume_conditional_into(stmt, out),
+            Statement::Const(_) => {
+                // Constants have been propagated everywhere by this point, so we no longer need const declarations.
             }
-            AssertVariant::AssertEq(left, right) => {
-                // Reconstruct the lhs of the binary expression.
-                let (left, mut statements) = self.consume_expression_and_define(left);
-                // Reconstruct the rhs of the binary expression.
-                let (right, right_statements) = self.consume_expression_and_define(right);
-                // Accumulate any statements produced.
-                statements.extend(right_statements);
-
-                (AssertVariant::AssertEq(left, right), statements)
+            Statement::Definition(stmt) => self.consume_definition_into(stmt, out),
+            Statement::Expression(stmt) => {
+                let expr = self.consume_expression_into(stmt.expression, out);
+                out.push(ExpressionStatement { expression: expr, ..stmt }.into());
             }
-            AssertVariant::AssertNeq(left, right) => {
-                // Reconstruct the lhs of the binary expression.
-                let (left, mut statements) = self.consume_expression_and_define(left);
-                // Reconstruct the rhs of the binary expression.
-                let (right, right_statements) = self.consume_expression_and_define(right);
-                // Accumulate any statements produced.
-                statements.extend(right_statements);
-
-                (AssertVariant::AssertNeq(left, right), statements)
+            Statement::Iteration(_) => {
+                panic!("`IterationStatement`s should not be in the AST at this phase of compilation.");
             }
-        };
-
-        // Add the assert statement to the list of produced statements.
-        statements.push(AssertStatement { variant, ..input }.into());
-
-        statements
+            Statement::Return(stmt) => self.consume_return_into(stmt, out),
+        }
     }
 
-    /// Consume all `AssignStatement`s, renaming as necessary.
-    fn consume_assign(&mut self, mut assign: AssignStatement) -> Self::Output {
-        let (value, mut statements) = self.consume_expression(assign.value);
-        if let Expression::Path(path) = assign.place {
-            // Then assign a new unique name to the left-hand-side of the assignment.
-            // Note that this order is necessary to ensure that the right-hand-side uses the correct name when consuming a complex assignment.
-            // We really expect `path` to refer to a local variable so we only care about the result of `identifier().name`.
-            let new_place = self.rename_identifier(*path.identifier());
+    fn consume_assert_into(&mut self, input: AssertStatement, out: &mut Vec<Statement>) {
+        let variant = match input.variant {
+            AssertVariant::Assert(expr) => AssertVariant::Assert(self.consume_expression_and_define_into(expr, out)),
+            AssertVariant::AssertEq(left, right) => {
+                let left = self.consume_expression_and_define_into(left, out);
+                let right = self.consume_expression_and_define_into(right, out);
+                AssertVariant::AssertEq(left, right)
+            }
+            AssertVariant::AssertNeq(left, right) => {
+                let left = self.consume_expression_and_define_into(left, out);
+                let right = self.consume_expression_and_define_into(right, out);
+                AssertVariant::AssertNeq(left, right)
+            }
+        };
+        out.push(AssertStatement { variant, ..input }.into());
+    }
 
-            statements.push(self.simple_definition(new_place, value));
-            statements
+    fn consume_assign_into(&mut self, mut assign: AssignStatement, out: &mut Vec<Statement>) {
+        let value = self.consume_expression_into(assign.value, out);
+        if let Expression::Path(path) = assign.place {
+            let new_place = self.rename_identifier(*path.identifier());
+            out.push(self.simple_definition(new_place, value));
         } else {
-            // It must be a sequence of accesses ending in an identifier.
-            // This loop will iterate until the identifier is reached.
-            // For example, `some_identifier[i].member` -> `some_identifier[i]` -> `some_identifier`.
-            // All we need to do is consume that identifier to possibly get a new name.
             let mut place = &mut assign.place;
             loop {
                 match place {
@@ -104,12 +77,10 @@ impl StatementConsumer for SsaFormingVisitor<'_> {
                     Expression::MemberAccess(member_access) => place = &mut member_access.inner,
                     Expression::TupleAccess(tuple_access) => place = &mut tuple_access.tuple,
                     expr @ Expression::Path(..) => {
-                        let (new_expr, statements2) = self.consume_expression(std::mem::take(expr));
-                        *expr = new_expr;
-                        statements.extend(statements2);
+                        *expr = self.consume_expression_into(std::mem::take(expr), out);
                         assign.value = value;
-                        statements.push(assign.into());
-                        return statements;
+                        out.push(assign.into());
+                        return;
                     }
                     _ => panic!("Type checking should have ensured this is not possible."),
                 }
@@ -117,154 +88,123 @@ impl StatementConsumer for SsaFormingVisitor<'_> {
         }
     }
 
-    /// Consumes a `Block`, flattening its constituent `ConditionalStatement`s.
-    fn consume_block(&mut self, block: Block) -> Self::Output {
-        block.statements.into_iter().flat_map(|statement| self.consume_statement(statement)).collect()
+    #[inline]
+    fn consume_block_into(&mut self, block: Block, out: &mut Vec<Statement>) {
+        out.reserve(block.statements.len());
+        for statement in block.statements {
+            self.consume_statement_into(statement, out);
+        }
     }
 
-    /// Consumes a `ConditionalStatement`, producing phi functions (assign statements) for variables written in the then-block and otherwise-block.
-    /// For more information on phi functions, see https://en.wikipedia.org/wiki/Static_single_assignment_form.
-    /// Furthermore a new `AssignStatement` is introduced for non-trivial expressions in the condition of `ConditionalStatement`s.
-    /// For example,
-    ///   - `if x > 0 { x = x + 1 }` becomes `let $cond$0 = x > 0; if $cond$0 { x = x + 1; }`
-    ///   - `if true { x = x + 1 }` remains the same.
-    ///   - `if b { x = x + 1 }` remains the same.
-    fn consume_conditional(&mut self, conditional: ConditionalStatement) -> Self::Output {
+    fn consume_conditional_into(&mut self, conditional: ConditionalStatement, out: &mut Vec<Statement>) {
         // Simplify the condition and add it into the rename table.
-        let (condition, mut statements) = self.consume_expression_and_define(conditional.condition);
+        let condition = self.consume_expression_and_define_into(conditional.condition, out);
 
-        // Instantiate a `RenameTable` for the then-block.
+        // Enter a scope for the then-block.
         self.push();
-
-        // Consume the then-block.
         let then = Block {
             span: conditional.then.span,
             id: conditional.then.id,
             statements: self.consume_block(conditional.then),
         };
+        let if_table = self.rename_table.pop_snapshot();
 
-        // Remove the `RenameTable` for the then-block.
-        let if_table = self.pop();
-
-        // Instantiate a `RenameTable` for the otherwise-block.
+        // Enter a scope for the otherwise-block.
         self.push();
-
-        // Consume the otherwise-block and flatten its constituent statements into the current block.
-        let otherwise = conditional.otherwise.map(|otherwise| Box::new(Statement::Block(match *otherwise {
-            Statement::Block(block) => Block {
-                span: block.span,
-                id: block.id,
-                statements: self.consume_block(block),
-            },
-            Statement::Conditional(conditional) => Block {
-                span: conditional.span,
-                id: conditional.id,
-                statements: self.consume_conditional(conditional),
-            },
-            _ => panic!("Type checking guarantees that the otherwise-block of a conditional statement is a block or another conditional statement."),
-        })));
-
-        // Remove the `RenameTable` for the otherwise-block.
-        let else_table = self.pop();
+        let otherwise = conditional.otherwise.map(|otherwise| {
+            Box::new(Statement::Block(match *otherwise {
+                Statement::Block(block) => Block {
+                    span: block.span,
+                    id: block.id,
+                    statements: self.consume_block(block),
+                },
+                Statement::Conditional(conditional) => Block {
+                    span: conditional.span,
+                    id: conditional.id,
+                    statements: self.consume_conditional(conditional),
+                },
+                _ => panic!(
+                    "Type checking guarantees that the otherwise-block of a conditional statement is a block or another conditional statement."
+                ),
+            }))
+        });
+        let else_table = self.rename_table.pop_snapshot();
 
         // Add reconstructed conditional statement to the list of produced statements.
-        statements.push(ConditionalStatement { condition: condition.clone(), then, otherwise, ..conditional }.into());
+        out.push(ConditionalStatement { condition: condition.clone(), then, otherwise, ..conditional }.into());
 
-        // Compute the write set for the variables written in the then-block or otherwise-block.
-        let if_write_set: IndexSet<&Symbol> = IndexSet::from_iter(if_table.local_names());
-        let else_write_set: IndexSet<&Symbol> = IndexSet::from_iter(else_table.local_names());
-        let write_set = if_write_set.union(&else_write_set);
-
-        // For each variable in the write set, instantiate and add a phi function to the list of produced statements.
-        for symbol in write_set {
-            // Note that phi functions only need to be instantiated if the variable exists before the `ConditionalStatement`.
-            if self.rename_table.lookup(**symbol).is_some() {
-                // Helper to lookup an and create an argument for the phi function.
-                let create_phi_argument = |table: &RenameTable, symbol: Symbol| -> Expression {
-                    let name =
-                        *table.lookup(symbol).unwrap_or_else(|| panic!("Symbol {symbol} should exist in the program."));
-                    let id = *table
-                        .lookup_id(&name)
-                        .unwrap_or_else(|| panic!("Symbol {name} should exist in the rename table."));
-                    Path::from(Identifier { name, span: Default::default(), id }).to_local().into()
-                };
-
-                // Create a new name for the variable written to in the `ConditionalStatement`.
-                let new_name = self.state.assigner.unique_symbol(symbol, "$");
-
-                // Create the arguments for the phi function.
-                let if_true = create_phi_argument(&if_table, **symbol);
-                let if_false = create_phi_argument(&else_table, **symbol);
-
-                // Create a new node ID for the phi function.
-                let id = self.state.node_builder.next_id();
-                // Update the type of the node ID.
-                let Some(type_) = self.state.type_table.get(&if_true.id()) else {
-                    panic!("Type checking guarantees that all expressions have a type.");
-                };
-                self.state.type_table.insert(id, type_);
-
-                // Construct a ternary expression for the phi function.
-                let (value, stmts) = self.consume_ternary(TernaryExpression {
-                    condition: condition.clone(),
-                    if_true,
-                    if_false,
-                    span: Default::default(),
-                    id,
-                });
-
-                statements.extend(stmts);
-
-                // Get the ID for the new name of the variable.
-                let id = *self.rename_table.lookup_id(symbol).unwrap_or_else(|| {
-                    panic!("The ID for the symbol `{symbol}` should already exist in the rename table.")
-                });
-
-                // Update the `RenameTable` with the new name of the variable.
-                self.rename_table.update(**symbol, new_name, id);
-
-                // Create a new `DefinitionStatement` for the phi function.
-                let identifier = Identifier { name: new_name, span: Default::default(), id };
-                let assignment = self.simple_definition(identifier, value);
-
-                // Store the generated phi function.
-                statements.push(assignment);
+        // For each variable written in either branch (preserving `if` then `else` first-write order),
+        // instantiate a phi function if the variable existed before the `ConditionalStatement`.
+        for &(symbol, _, _) in &if_table.entries {
+            self.emit_phi_if_live(symbol, &condition, &if_table, &else_table, out);
+        }
+        for &(symbol, _, _) in &else_table.entries {
+            if if_table.get(symbol).is_none() {
+                self.emit_phi_if_live(symbol, &condition, &if_table, &else_table, out);
             }
         }
-
-        statements
     }
 
-    fn consume_const(&mut self, _: ConstDeclaration) -> Self::Output {
-        // Constants have been propagated everywhere by this point, so we no longer need const declarations.
-        Default::default()
+    fn emit_phi_if_live(
+        &mut self,
+        symbol: Symbol,
+        condition: &Expression,
+        if_table: &ScopeSnapshot,
+        else_table: &ScopeSnapshot,
+        out: &mut Vec<Statement>,
+    ) {
+        if self.rename_table.lookup(symbol).is_none() {
+            return;
+        }
+        let create_phi_argument = |slf: &Self, table: &ScopeSnapshot, symbol: Symbol| -> Expression {
+            let (name, id) = table
+                .get(symbol)
+                .or_else(|| slf.rename_table.lookup_entry(symbol))
+                .unwrap_or_else(|| panic!("Symbol {symbol} should exist in the program."));
+            Path::from(Identifier { name, span: Default::default(), id }).to_local().into()
+        };
+
+        let new_name = self.state.assigner.unique_symbol(symbol, "$");
+        let if_true = create_phi_argument(self, if_table, symbol);
+        let if_false = create_phi_argument(self, else_table, symbol);
+
+        let id = self.state.node_builder.next_id();
+        let Some(type_) = self.state.type_table.get(&if_true.id()) else {
+            panic!("Type checking guarantees that all expressions have a type.");
+        };
+        self.state.type_table.insert(id, type_);
+
+        let value = self.consume_ternary_into(
+            TernaryExpression { condition: condition.clone(), if_true, if_false, span: Default::default(), id },
+            out,
+        );
+
+        let id = self
+            .rename_table
+            .lookup_id(symbol)
+            .unwrap_or_else(|| panic!("The ID for the symbol `{symbol}` should already exist in the rename table."));
+
+        self.rename_table.update(symbol, new_name, id);
+        let identifier = Identifier { name: new_name, span: Default::default(), id };
+        out.push(self.simple_definition(identifier, value));
     }
 
-    /// Consumes the `DefinitionStatement` into an `AssignStatement`, renaming the left-hand-side as appropriate.
-    fn consume_definition(&mut self, definition: DefinitionStatement) -> Self::Output {
+    fn consume_definition_into(&mut self, definition: DefinitionStatement, out: &mut Vec<Statement>) {
         match definition.place {
             DefinitionPlace::Single(identifier) => {
-                // Consume the right-hand-side of the definition.
-                let (value, mut rhs_statements) = self.consume_expression(definition.value);
-
-                // Rename identifier if needed.
+                let value = self.consume_expression_into(definition.value, out);
                 let new_identifier = if self.rename_defs { self.rename_identifier(identifier) } else { identifier };
-
-                // Create a new assignment statement.
-                rhs_statements.push(self.simple_definition(new_identifier, value));
-                rhs_statements
+                out.push(self.simple_definition(new_identifier, value));
             }
             DefinitionPlace::Multiple(identifiers) => {
-                // Rename identifiers if needed.
                 let new_identifiers = if self.rename_defs {
                     identifiers.into_iter().map(|id| self.rename_identifier(id)).collect()
                 } else {
                     identifiers
                 };
 
-                let (value, mut rhs_statements) = self.consume_expression(definition.value);
+                let value = self.consume_expression_into(definition.value, out);
 
-                // Record each identifier's type, since phi functions look up their operands' types by ID.
                 if let Some(type_) = self.state.type_table.get(&value.id())
                     && let TypeKind::Tuple(tuple_type) = self.state.types.resolve(type_)
                 {
@@ -273,47 +213,76 @@ impl StatementConsumer for SsaFormingVisitor<'_> {
                     }
                 }
 
-                // Construct the lhs of the assignment.
                 let place = DefinitionPlace::Multiple(new_identifiers);
-
-                // Create the definition.
-                let def_stmt = DefinitionStatement { place, type_: None, value, ..definition }.into();
-                rhs_statements.push(def_stmt);
-                rhs_statements
+                out.push(DefinitionStatement { place, type_: None, value, ..definition }.into());
             }
         }
     }
 
-    /// Consumes the expressions associated with `ExpressionStatement`, returning the simplified `ExpressionStatement`.
-    fn consume_expression_statement(&mut self, mut input: ExpressionStatement) -> Self::Output {
-        let (expr, mut statements) = self.consume_expression(input.expression);
-        input.expression = expr;
-        statements.push(input.into());
-        statements
+    fn consume_return_into(&mut self, mut input: ReturnStatement, out: &mut Vec<Statement>) {
+        if let Expression::Tuple(tuple_expr) = &mut input.expression {
+            for element in tuple_expr.elements.iter_mut() {
+                *element = self.consume_expression_and_define_into(std::mem::take(element), out);
+            }
+            out.push(input.into());
+        } else {
+            input.expression = self.consume_expression_and_define_into(input.expression, out);
+            out.push(input.into());
+        }
+    }
+}
+
+impl StatementConsumer for SsaFormingVisitor<'_> {
+    type Output = Vec<Statement>;
+
+    fn consume_assert(&mut self, input: AssertStatement) -> Self::Output {
+        let mut out = Vec::new();
+        self.consume_assert_into(input, &mut out);
+        out
+    }
+
+    fn consume_assign(&mut self, assign: AssignStatement) -> Self::Output {
+        let mut out = Vec::new();
+        self.consume_assign_into(assign, &mut out);
+        out
+    }
+
+    fn consume_block(&mut self, block: Block) -> Self::Output {
+        let mut out = Vec::with_capacity(block.statements.len());
+        self.consume_block_into(block, &mut out);
+        out
+    }
+
+    fn consume_conditional(&mut self, conditional: ConditionalStatement) -> Self::Output {
+        let mut out = Vec::new();
+        self.consume_conditional_into(conditional, &mut out);
+        out
+    }
+
+    fn consume_const(&mut self, _: ConstDeclaration) -> Self::Output {
+        Vec::new()
+    }
+
+    fn consume_definition(&mut self, definition: DefinitionStatement) -> Self::Output {
+        let mut out = Vec::new();
+        self.consume_definition_into(definition, &mut out);
+        out
+    }
+
+    fn consume_expression_statement(&mut self, input: ExpressionStatement) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(input.expression, &mut out);
+        out.push(ExpressionStatement { expression: expr, ..input }.into());
+        out
     }
 
     fn consume_iteration(&mut self, _input: IterationStatement) -> Self::Output {
         panic!("`IterationStatement`s should not be in the AST at this phase of compilation.");
     }
 
-    /// Reconstructs the expression associated with the return statement, returning a simplified `ReturnStatement`.
-    /// Note that type checking guarantees that there is at most one `ReturnStatement` in a block.
-    fn consume_return(&mut self, mut input: ReturnStatement) -> Self::Output {
-        if let Expression::Tuple(tuple_expr) = &mut input.expression {
-            // Leave tuple expressions alone.
-            let mut statements = Vec::new();
-            for element in tuple_expr.elements.iter_mut() {
-                let (new_element, new_statements) = self.consume_expression_and_define(std::mem::take(element));
-                *element = new_element;
-                statements.extend(new_statements);
-            }
-            statements.push(input.into());
-            statements
-        } else {
-            let (expression, mut statements) = self.consume_expression_and_define(input.expression);
-            input.expression = expression;
-            statements.push(input.into());
-            statements
-        }
+    fn consume_return(&mut self, input: ReturnStatement) -> Self::Output {
+        let mut out = Vec::new();
+        self.consume_return_into(input, &mut out);
+        out
     }
 }

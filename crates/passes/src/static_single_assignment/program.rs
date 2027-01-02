@@ -17,27 +17,9 @@
 use super::SsaFormingVisitor;
 
 use leo_ast::{
-    Block,
-    Composite,
-    CompositeConsumer,
-    Constructor,
-    ConstructorConsumer,
-    Function,
-    FunctionConsumer,
-    Identifier,
-    Library,
-    LibraryConsumer,
-    Member,
-    Module,
-    ModuleConsumer,
-    Node as _,
-    Program,
-    ProgramConsumer,
-    ProgramScope,
-    ProgramScopeConsumer,
-    StatementConsumer,
-    Stub,
-    StubConsumer,
+    Block, Composite, CompositeConsumer, Constructor, ConstructorConsumer, Function, FunctionConsumer, Identifier,
+    Library, LibraryConsumer, Member, Module, ModuleConsumer, Node as _, Program, ProgramConsumer, ProgramScope,
+    ProgramScopeConsumer, StatementConsumer, Stub, StubConsumer,
 };
 use leo_span::{Symbol, sym};
 
@@ -74,7 +56,7 @@ impl FunctionConsumer for SsaFormingVisitor<'_> {
     /// Reconstructs the `Function`s in the `Program`, while allocating the appropriate `RenameTable`s.
     fn consume_function(&mut self, mut function: Function) -> Self::Output {
         // Allocate a `RenameTable` for the function.
-        self.push();
+        self.enter_root_scope();
 
         if self.rename_defs {
             // For each input, change to a unique name.
@@ -100,7 +82,7 @@ impl FunctionConsumer for SsaFormingVisitor<'_> {
             Block { span: function.block.span, id: function.block.id, statements: self.consume_block(function.block) };
 
         // Remove the `RenameTable` for the function.
-        self.pop();
+        self.rename_table.pop();
 
         function
     }
@@ -112,7 +94,7 @@ impl ConstructorConsumer for SsaFormingVisitor<'_> {
     /// Reconstructs the `Constructor` in the `Program`, while allocating the appropriate `RenameTable`s.
     fn consume_constructor(&mut self, mut constructor: Constructor) -> Self::Output {
         // Allocate a `RenameTable` for the constructor.
-        self.push();
+        self.enter_root_scope();
         // Rename the constructor's block.
         constructor.block = Block {
             span: constructor.block.span,
@@ -120,7 +102,7 @@ impl ConstructorConsumer for SsaFormingVisitor<'_> {
             statements: self.consume_block(constructor.block),
         };
         // Remove the `RenameTable` for the constructor.
-        self.pop();
+        self.rename_table.pop();
 
         constructor
     }

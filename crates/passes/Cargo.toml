@@ -30,6 +30,7 @@ leo-span      = { workspace = true }
 # third party dependencies
 anyhow        = { workspace = true }
 base62        = { workspace = true }
+fxhash        = { workspace = true }
 indexmap      = { workspace = true }
 itertools     = { workspace = true }
 num-traits    = { workspace = true }

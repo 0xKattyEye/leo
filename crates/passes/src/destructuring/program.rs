@@ -20,11 +20,13 @@ use leo_ast::{AstReconstructor, Constructor, Function, UnitReconstructor};
 
 impl UnitReconstructor for DestructuringVisitor<'_> {
     fn reconstruct_function(&mut self, input: Function) -> Function {
+        self.tuples.clear();
         let block = self.reconstruct_block(input.block).0;
         Function { block, ..input }
     }
 
     fn reconstruct_constructor(&mut self, input: Constructor) -> Constructor {
+        self.tuples.clear();
         let block = self.reconstruct_block(input.block).0;
         Constructor { block, ..input }
     }

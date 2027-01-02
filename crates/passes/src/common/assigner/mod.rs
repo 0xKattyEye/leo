@@ -52,7 +52,29 @@ impl AssignerInner {
     /// Return a new unique `Symbol` from a `&str`.
     fn unique_symbol(&mut self, arg: impl Display, separator: impl Display) -> Symbol {
         self.counter += 1;
-        Symbol::intern(&format!("{}{}{}", arg, separator, self.counter - 1))
+        let count = self.counter - 1;
+        struct StackBuf {
+            buf: [u8; 64],
+            len: usize,
+        }
+        impl std::fmt::Write for StackBuf {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let bytes = s.as_bytes();
+                if self.len + bytes.len() > self.buf.len() {
+                    return Err(std::fmt::Error);
+                }
+                self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+                self.len += bytes.len();
+                Ok(())
+            }
+        }
+        let mut stack = StackBuf { buf: [0u8; 64], len: 0 };
+        if std::fmt::Write::write_fmt(&mut stack, format_args!("{arg}{separator}{count}")).is_ok() {
+            let s = std::str::from_utf8(&stack.buf[..stack.len]).expect("formatted ASCII/UTF-8");
+            Symbol::intern(s)
+        } else {
+            Symbol::intern(&format!("{arg}{separator}{count}"))
+        }
     }
 
     /// Constructs the definition statement `let place = expr;`.

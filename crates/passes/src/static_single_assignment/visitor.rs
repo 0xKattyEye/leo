@@ -31,21 +31,22 @@ pub struct SsaFormingVisitor<'a> {
 
 impl<'a> SsaFormingVisitor<'a> {
     pub fn new(state: &'a mut CompilerState, input: crate::SsaFormingInput, program: Symbol) -> Self {
-        Self { state, rename_table: RenameTable::new(None), program, rename_defs: input.rename_defs }
+        Self { state, rename_table: RenameTable::new(), program, rename_defs: input.rename_defs }
     }
 
-    /// Pushes a new scope, setting the current scope as the new scope's parent.
+    /// Resets the rename table and enters a fresh function/constructor scope, retaining map capacity.
+    #[inline]
+    pub(crate) fn enter_root_scope(&mut self) {
+        self.rename_table.reset();
+        self.rename_table.push();
+    }
+
+    #[inline]
     pub(crate) fn push(&mut self) {
-        let parent_table = core::mem::take(&mut self.rename_table);
-        self.rename_table = RenameTable::new(Some(Box::from(parent_table)));
+        self.rename_table.push();
     }
 
-    /// If the RenameTable has a parent, then `self.rename_table` is set to the parent, otherwise it is set to a default `RenameTable`.
-    pub(crate) fn pop(&mut self) -> RenameTable {
-        let parent = self.rename_table.parent.clone().unwrap_or_default();
-        core::mem::replace(&mut self.rename_table, *parent)
-    }
-
+    #[inline]
     pub(crate) fn rename_identifier(&mut self, mut identifier: Identifier) -> Identifier {
         // Associate this name with its id.
         self.rename_table.update(identifier.name, identifier.name, identifier.id);
@@ -56,6 +57,7 @@ impl<'a> SsaFormingVisitor<'a> {
         identifier
     }
 
+    #[inline]
     pub(crate) fn simple_definition(&mut self, identifier: Identifier, rhs: Expression) -> Statement {
         // Update the type table.
         let type_ = match self.state.type_table.get(&rhs.id()) {

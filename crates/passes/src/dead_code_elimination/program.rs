@@ -46,7 +46,7 @@ impl UnitReconstructor for DeadCodeEliminatingVisitor<'_> {
 
     fn reconstruct_function(&mut self, mut input: Function) -> Function {
         // Reset the state of the dead code eliminator.
-        self.used_variables.clear();
+        self.clear_used();
         // Traverse the function body.
         input.block = self.reconstruct_block(input.block).0;
         input
@@ -54,7 +54,7 @@ impl UnitReconstructor for DeadCodeEliminatingVisitor<'_> {
 
     fn reconstruct_constructor(&mut self, mut input: Constructor) -> Constructor {
         // Reset the state of the dead code eliminator.
-        self.used_variables.clear();
+        self.clear_used();
         // Traverse the constructor body.
         input.block = self.reconstruct_block(input.block).0;
         // If the reconstructed input has no statements that produce instructions, and the constructor is a custom one, return an error.

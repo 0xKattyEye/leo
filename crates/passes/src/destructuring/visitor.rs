@@ -17,97 +17,20 @@
 use crate::CompilerState;
 
 use leo_ast::{
-    AstReconstructor,
-    BinaryExpression,
-    BinaryOperation,
-    DefinitionPlace,
-    DefinitionStatement,
-    Expression,
-    Identifier,
-    Node as _,
-    Path,
-    Statement,
-    TupleExpression,
-    TypeKind,
-    TypeNode,
+    BinaryExpression, BinaryOperation, DefinitionPlace, DefinitionStatement, Expression, Identifier, Node as _,
+    Statement, TypeKind, TypeNode,
 };
 use leo_span::Symbol;
 
-use indexmap::IndexMap;
+use fxhash::FxHashMap;
 
 pub struct DestructuringVisitor<'a> {
     pub state: &'a mut CompilerState,
     /// A mapping between variables and tuple elements.
-    pub tuples: IndexMap<Symbol, Vec<Identifier>>,
+    pub tuples: FxHashMap<Symbol, Vec<Identifier>>,
 }
 
 impl DestructuringVisitor<'_> {
-    /// Similar to `reconstruct_expression`, except that if `expression` is of tuple type, returns it as a tuple
-    /// literal `(mem1, mem2, mem3, ...)`.
-    pub fn reconstruct_expression_tuple(&mut self, expression: Expression) -> (Expression, Vec<Statement>) {
-        let TypeKind::Tuple(tuple_type) = self
-            .state
-            .types
-            .resolve(self.state.type_table.get(&expression.id()).expect("Expressions should have types."))
-        else {
-            // It's not a tuple, so there's no more to do.
-            return self.reconstruct_expression(expression, &());
-        };
-
-        let (new_expression, mut statements) = self.reconstruct_expression(expression, &());
-
-        match new_expression {
-            Expression::Path(path) => {
-                // It's a variable name, so just get the member identifiers we've already made.
-                let identifiers = self.tuples.get(&path.identifier().name).expect("Tuples should have been found");
-                let elements: Vec<Expression> =
-                    identifiers.iter().map(|identifier| Path::from(*identifier).to_local().into()).collect();
-
-                let tuple: Expression =
-                    TupleExpression { elements, span: Default::default(), id: self.state.node_builder.next_id() }
-                        .into();
-
-                let ty = self.state.types.intern(&TypeKind::Tuple(tuple_type.clone()));
-                self.state.type_table.insert(tuple.id(), ty);
-
-                (tuple, statements)
-            }
-
-            tuple @ Expression::Tuple(..) => {
-                // It's already a tuple literal.
-                (tuple, statements)
-            }
-
-            expr @ (Expression::Call(..) | Expression::DynamicOp(..) | Expression::Intrinsic(..)) => {
-                // It's a call, so we'll need to make a new definition for the variables.
-                let definition_stmt = self.assign_tuple(expr, Symbol::intern("destructure"));
-                let Statement::Definition(DefinitionStatement {
-                    place: DefinitionPlace::Multiple(identifiers), ..
-                }) = &definition_stmt
-                else {
-                    panic!("`assign_tuple` always creates a definition with `Multiple`");
-                };
-
-                let elements = identifiers.iter().map(|identifier| Path::from(*identifier).to_local().into()).collect();
-
-                let expr = Expression::Tuple(TupleExpression {
-                    elements,
-                    span: Default::default(),
-                    id: self.state.node_builder.next_id(),
-                });
-
-                let ty = self.state.types.intern(&TypeKind::Tuple(tuple_type.clone()));
-                self.state.type_table.insert(expr.id(), ty);
-
-                statements.push(definition_stmt);
-
-                (expr, statements)
-            }
-
-            _ => panic!("Tuples may only be identifiers, tuple literals, or calls."),
-        }
-    }
-
     /// Folds an iterator of expressions into a left-associated chain using `op`.
     ///
     /// Given expressions `[e1, e2, e3]`, this produces `((e1 op e2) op e3)`.

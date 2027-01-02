@@ -17,22 +17,19 @@
 use crate::CompilerState;
 
 use leo_ast::{
-    BinaryOperation,
-    DynamicOpKind,
-    Expression,
-    Identifier,
-    LiteralVariant,
-    Node as _,
-    Path,
-    UnaryOperation,
+    BinaryOperation, DynamicOpKind, Expression, Identifier, LiteralVariant, Node as _, Path, UnaryOperation,
 };
 use leo_span::Symbol;
 
-use std::collections::HashMap;
+use fxhash::FxHashMap;
 
 /// An atomic expression - path or literal.
+///
+/// Single-segment local paths use [`Atom::Local`] so SSA expressions avoid per-operand `Vec` heap
+/// allocations.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub enum Atom {
+    Local(Symbol),
     Path(Vec<Symbol>),
     Literal(LiteralVariant),
 }
@@ -62,48 +59,79 @@ impl From<Atom> for Expr {
 
 #[derive(Default, Debug)]
 pub struct Scope {
-    pub expressions: HashMap<Expr, Symbol>,
+    /// Compound expressions and literals mapped to the variable holding their value.
+    pub expressions: FxHashMap<Expr, Symbol>,
+    /// Local single-segment path aliases (`place -> canonical_symbol`), kept separate from
+    /// `expressions` so local variable lookups avoid `Vec` allocations and `Expr` hashing.
+    pub local_paths: FxHashMap<Symbol, Symbol>,
+    /// Qualified multi-segment path aliases (`[q0, ..., name] -> canonical_symbol`).
+    pub qualified_paths: FxHashMap<Vec<Symbol>, Symbol>,
 }
 
 pub struct CommonSubexpressionEliminatingVisitor<'a> {
     pub state: &'a mut CompilerState,
 
     pub scopes: Vec<Scope>,
+    /// Recycled scope maps retained across blocks to avoid per-block hash table allocations.
+    pub(crate) scope_pool: Vec<Scope>,
 }
 
-impl CommonSubexpressionEliminatingVisitor<'_> {
+impl<'a> CommonSubexpressionEliminatingVisitor<'a> {
+    pub fn new(state: &'a mut CompilerState) -> Self {
+        Self { state, scopes: Vec::new(), scope_pool: Vec::new() }
+    }
     pub fn in_scope<T>(&mut self, func: impl FnOnce(&mut Self) -> T) -> T {
-        self.scopes.push(Default::default());
+        self.scopes.push(self.scope_pool.pop().unwrap_or_default());
         let result = func(self);
-        self.scopes.pop();
+        if let Some(mut scope) = self.scopes.pop() {
+            scope.expressions.clear();
+            scope.local_paths.clear();
+            scope.qualified_paths.clear();
+            self.scope_pool.push(scope);
+        }
         result
     }
 
-    /// Turn `expression` into an `Atom` if possible, looking it up in the expression
-    /// tables when it's a path. Also changes `expression` into the found value.
+    #[inline]
+    fn lookup_local_path(&self, sym: Symbol) -> Option<Symbol> {
+        self.scopes.iter().rev().find_map(|scope| scope.local_paths.get(&sym).copied())
+    }
+
+    /// Turn `expression` into an `Atom` if possible, looking it up in the scope
+    /// tables when it's a path. Also changes `expression` into the found value when aliased.
     fn try_atom(&self, expression: &mut Expression) -> Option<Atom> {
-        // Get the ID of the expression.
-        let id = expression.id();
-        // Modify the expression in place if it's a path that can be replaced.
         let value = match expression {
             Expression::Literal(literal) => Atom::Literal(literal.variant.clone()),
             Expression::Path(path) => {
-                let atom_path =
-                    Atom::Path(path.qualifier().iter().map(|id| id.name).chain([path.identifier().name]).collect());
-                let expr = Expr::Atom(atom_path);
-                if let Some(name) = self.scopes.iter().rev().find_map(|scope| scope.expressions.get(&expr)) {
-                    // Get the type of the expression.
-                    let type_ = self.state.type_table.get(&id)?;
-                    // Construct a new path for this identifier.
-                    let p = Path::from(Identifier::new(*name, self.state.node_builder.next_id())).to_local();
-                    // Assign the type of the path.
-                    self.state.type_table.insert(p.id(), type_);
-                    // This path is mapped to some name already, so replace it.
-                    *path = p;
-                    Atom::Path(vec![*name])
+                if path.qualifier().is_empty() {
+                    let orig = path.identifier().name;
+                    if let Some(name) = self.lookup_local_path(orig) {
+                        if name != orig {
+                            let id = path.id();
+                            let type_ = self.state.type_table.get(&id)?;
+                            let p = Path::from(Identifier::new(name, self.state.node_builder.next_id())).to_local();
+                            self.state.type_table.insert(p.id(), type_);
+                            *path = p;
+                        }
+                        Atom::Local(name)
+                    } else {
+                        Atom::Local(orig)
+                    }
                 } else {
-                    let Expr::Atom(atom_path) = expr else { unreachable!() };
-                    atom_path
+                    let atom_path: Vec<Symbol> =
+                        path.qualifier().iter().map(|id| id.name).chain([path.identifier().name]).collect();
+                    if let Some(&name) =
+                        self.scopes.iter().rev().find_map(|scope| scope.qualified_paths.get(&atom_path))
+                    {
+                        let id = path.id();
+                        let type_ = self.state.type_table.get(&id)?;
+                        let p = Path::from(Identifier::new(name, self.state.node_builder.next_id())).to_local();
+                        self.state.type_table.insert(p.id(), type_);
+                        *path = p;
+                        Atom::Local(name)
+                    } else {
+                        Atom::Path(atom_path)
+                    }
                 }
             }
 
@@ -138,6 +166,48 @@ impl CommonSubexpressionEliminatingVisitor<'_> {
     /// another path, and thus its definition is no longer needed.
     pub fn try_expr(&mut self, mut expression: Expression, place: Option<Symbol>) -> Option<(Expression, bool)> {
         let span = expression.span();
+
+        // Fast path for `Expression::Path`: avoids constructing `Expr::Atom(Atom::Path(..))` and
+        // hashing into the compound `expressions` table.
+        if let Expression::Path(path) = &expression {
+            if path.qualifier().is_empty() {
+                let orig = path.identifier().name;
+                if let Some(name) = self.lookup_local_path(orig) {
+                    if let Some(place) = place {
+                        self.scopes.last_mut().unwrap().local_paths.insert(place, name);
+                    }
+                    if name == orig {
+                        return Some((expression, false));
+                    }
+                    let id = expression.id();
+                    let type_ = self.state.type_table.get(&id)?;
+                    let identifier = Identifier { name, span, id: self.state.node_builder.next_id() };
+                    self.state.type_table.insert(identifier.id, type_);
+                    return Some((Path::from(identifier).to_local().into(), place.is_some()));
+                }
+                if let Some(place) = place {
+                    self.scopes.last_mut().unwrap().local_paths.insert(orig, place);
+                }
+                return Some((expression, false));
+            }
+            let key: Vec<Symbol> = path.qualifier().iter().map(|id| id.name).chain([path.identifier().name]).collect();
+            if let Some(&name) = self.scopes.iter().rev().find_map(|scope| scope.qualified_paths.get(&key)) {
+                let id = expression.id();
+                let type_ = self.state.type_table.get(&id)?;
+                let identifier = Identifier { name, span, id: self.state.node_builder.next_id() };
+                self.state.type_table.insert(identifier.id, type_);
+                if let Some(place) = place {
+                    self.scopes.last_mut().unwrap().local_paths.insert(place, name);
+                    return Some((Path::from(identifier).to_local().into(), true));
+                }
+                return Some((Path::from(identifier).to_local().into(), false));
+            }
+            if let Some(place) = place {
+                self.scopes.last_mut().unwrap().qualified_paths.insert(key, place);
+            }
+            return Some((expression, false));
+        }
+
         let expr: Expr = match &mut expression {
             Expression::ArrayAccess(array_access) => {
                 let array = self.try_atom(&mut array_access.array)?;
@@ -179,9 +249,7 @@ impl CommonSubexpressionEliminatingVisitor<'_> {
                 Expr::Binary { op: binary_expression.op, left, right }
             }
             Expression::Literal(literal) => Atom::Literal(literal.variant.clone()).into(),
-            Expression::Path(path) => {
-                Atom::Path(path.qualifier().iter().map(|id| id.name).chain([path.identifier().name]).collect()).into()
-            }
+            Expression::Path(_) => unreachable!("handled above"),
             Expression::Repeat(repeat_expression) => {
                 let value = self.try_atom(&mut repeat_expression.expr)?;
                 let count = self.try_atom(&mut repeat_expression.count)?;
@@ -267,7 +335,7 @@ impl CommonSubexpressionEliminatingVisitor<'_> {
         };
 
         for map in self.scopes.iter().rev() {
-            if let Some(name) = map.expressions.get(&expr).cloned() {
+            if let Some(&name) = map.expressions.get(&expr) {
                 // We already have a symbol whose value is this expression.
                 let identifier = Identifier { name, span, id: self.state.node_builder.next_id() };
                 // Get the type of the expression.
@@ -277,7 +345,7 @@ impl CommonSubexpressionEliminatingVisitor<'_> {
                 if let Some(place) = place {
                     // We were defining a new variable, whose right hand side is already defined, so map
                     // this variable to the previous variable.
-                    self.scopes.last_mut().unwrap().expressions.insert(Atom::Path(vec![place]).into(), name);
+                    self.scopes.last_mut().unwrap().local_paths.insert(place, name);
                     return Some((Path::from(identifier).to_local().into(), true));
                 }
                 return Some((Path::from(identifier).to_local().into(), false));

@@ -63,7 +63,7 @@ impl Pass for CommonSubexpressionEliminating {
     fn do_pass(_input: Self::Input, state: &mut crate::CompilerState) -> Result<Self::Output> {
         let ast = std::mem::take(&mut state.ast);
 
-        let mut visitor = CommonSubexpressionEliminatingVisitor { state, scopes: Default::default() };
+        let mut visitor = CommonSubexpressionEliminatingVisitor::new(state);
 
         let ast = ast.map(
             |program| visitor.reconstruct_program(program),

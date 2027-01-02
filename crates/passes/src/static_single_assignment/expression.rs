@@ -17,187 +17,149 @@
 use super::SsaFormingVisitor;
 
 use leo_ast::{
-    ArrayAccess,
-    ArrayExpression,
-    BinaryExpression,
-    CallExpression,
-    CastExpression,
-    Composite,
-    CompositeExpression,
-    CompositeFieldInitializer,
-    DynamicOpExpression,
-    DynamicOpKind,
-    Expression,
-    ExpressionConsumer,
-    Identifier,
-    IntrinsicExpression,
-    Literal,
-    MemberAccess,
-    Node,
-    Path,
-    RepeatExpression,
-    Statement,
-    TernaryExpression,
-    TupleAccess,
-    TupleExpression,
-    Type,
-    UnaryExpression,
-    UnitExpression,
+    ArrayAccess, ArrayExpression, BinaryExpression, CallExpression, CastExpression, Composite, CompositeExpression,
+    CompositeFieldInitializer, DynamicOpExpression, DynamicOpKind, Expression, ExpressionConsumer, Identifier,
+    IntrinsicExpression, Literal, MemberAccess, Node, Path, RepeatExpression, Statement, TernaryExpression,
+    TupleAccess, TupleExpression, Type, UnaryExpression, UnitExpression,
 };
 use leo_span::{Symbol, sym};
 
 use indexmap::IndexMap;
 
 impl SsaFormingVisitor<'_> {
-    /// Consume this expression and assign it to a variable (unless it's already an Identifier).
-    pub fn consume_expression_and_define(&mut self, input: Expression) -> (Expression, Vec<Statement>) {
-        let (expr, mut statements) = self.consume_expression(input);
+    /// Consume `input` directly into `out` and assign it to a variable (unless it's already an Identifier).
+    #[inline]
+    pub(crate) fn consume_expression_and_define_into(
+        &mut self,
+        input: Expression,
+        out: &mut Vec<Statement>,
+    ) -> Expression {
+        let expr = self.consume_expression_into(input, out);
         if matches!(expr, Expression::Path(..) | Expression::Unit(..) | Expression::Err(..)) {
-            (expr, statements)
+            expr
         } else {
             let (place, statement) = self.unique_simple_definition(expr);
-            statements.push(statement);
-            (Path::from(place).to_local().into(), statements)
+            out.push(statement);
+            Path::from(place).to_local().into()
         }
     }
-}
 
-impl ExpressionConsumer for SsaFormingVisitor<'_> {
-    type Output = (Expression, Vec<Statement>);
-
-    fn consume_array_access(&mut self, input: ArrayAccess) -> Self::Output {
-        let (array, statements) = self.consume_expression_and_define(input.array);
-        (ArrayAccess { array, ..input }.into(), statements)
-    }
-
-    fn consume_member_access(&mut self, input: MemberAccess) -> Self::Output {
-        // If the access expression is of the form `self.<name>`, then don't rename it.
-        if let Expression::Path(path) = &input.inner
-            && path.identifier().name == sym::SelfLower
-        {
-            return (input.into(), Vec::new());
+    /// Consume an expression and append any generated statements directly into `out`.
+    pub(crate) fn consume_expression_into(&mut self, input: Expression, out: &mut Vec<Statement>) -> Expression {
+        match input {
+            Expression::ArrayAccess(e) => {
+                let array = self.consume_expression_and_define_into(e.array, out);
+                ArrayAccess { array, ..*e }.into()
+            }
+            Expression::MemberAccess(e) => {
+                if let Expression::Path(path) = &e.inner
+                    && path.identifier().name == sym::SelfLower
+                {
+                    return (*e).into();
+                }
+                let inner = self.consume_expression_and_define_into(e.inner, out);
+                MemberAccess { inner, ..*e }.into()
+            }
+            Expression::TupleAccess(e) => {
+                let tuple = self.consume_expression_and_define_into(e.tuple, out);
+                TupleAccess { tuple, ..*e }.into()
+            }
+            Expression::Array(e) => {
+                let elements = e
+                    .elements
+                    .into_iter()
+                    .map(|element| self.consume_expression_and_define_into(element, out))
+                    .collect();
+                ArrayExpression { elements, ..e }.into()
+            }
+            Expression::Binary(e) => {
+                let left = self.consume_expression_and_define_into(e.left, out);
+                let right = self.consume_expression_and_define_into(e.right, out);
+                BinaryExpression { left, right, ..*e }.into()
+            }
+            Expression::Call(e) => {
+                let arguments = e
+                    .arguments
+                    .into_iter()
+                    .map(|argument| self.consume_expression_and_define_into(argument, out))
+                    .collect();
+                CallExpression { arguments, ..*e }.into()
+            }
+            Expression::DynamicOp(e) => {
+                let target_program = self.consume_expression_and_define_into(e.target_program, out);
+                let network = e.network.map(|n| self.consume_expression_and_define_into(n, out));
+                let kind = match e.kind {
+                    DynamicOpKind::Call { function, arguments } => {
+                        let arguments = arguments
+                            .into_iter()
+                            .map(|argument| self.consume_expression_and_define_into(argument, out))
+                            .collect();
+                        DynamicOpKind::Call { function, arguments }
+                    }
+                    DynamicOpKind::Read { storage } => DynamicOpKind::Read { storage },
+                    DynamicOpKind::Op { member, op, arguments } => {
+                        let arguments = arguments
+                            .into_iter()
+                            .map(|argument| self.consume_expression_and_define_into(argument, out))
+                            .collect();
+                        DynamicOpKind::Op { member, op, arguments }
+                    }
+                };
+                DynamicOpExpression { target_program, network, kind, ..*e }.into()
+            }
+            Expression::Cast(e) => {
+                let expression = self.consume_expression_and_define_into(e.expression, out);
+                CastExpression { expression, ..*e }.into()
+            }
+            Expression::Composite(e) => self.consume_composite_init_into(e, out),
+            Expression::Path(path) => self.rename_path(path),
+            Expression::Literal(e) => e.into(),
+            Expression::Repeat(e) => {
+                let expr = self.consume_expression_and_define_into(e.expr, out);
+                RepeatExpression { expr, ..*e }.into()
+            }
+            Expression::Ternary(e) => self.consume_ternary_into(*e, out),
+            Expression::Tuple(e) => {
+                let elements = e
+                    .elements
+                    .into_iter()
+                    .map(|element| self.consume_expression_and_define_into(element, out))
+                    .collect();
+                TupleExpression { elements, ..e }.into()
+            }
+            Expression::Unary(e) => {
+                let receiver = self.consume_expression_and_define_into(e.receiver, out);
+                UnaryExpression { receiver, ..*e }.into()
+            }
+            Expression::Unit(e) => e.into(),
+            Expression::Intrinsic(e) => {
+                let arguments =
+                    e.arguments.into_iter().map(|arg| self.consume_expression_and_define_into(arg, out)).collect();
+                IntrinsicExpression { arguments, ..*e }.into()
+            }
+            Expression::Async(e) => e.into(),
+            Expression::Err(e) => e.into(),
         }
-
-        let (inner, statements) = self.consume_expression_and_define(input.inner);
-        (MemberAccess { inner, ..input }.into(), statements)
     }
 
-    fn consume_tuple_access(&mut self, input: TupleAccess) -> Self::Output {
-        let (tuple, statements) = self.consume_expression_and_define(input.tuple);
-        (TupleAccess { tuple, ..input }.into(), statements)
+    #[inline]
+    fn rename_path(&self, path: Path) -> Expression {
+        if let Some(name) = path.try_local_symbol() {
+            let name = self.rename_table.lookup(name).unwrap_or(name);
+            path.with_updated_last_symbol(name).into()
+        } else {
+            path.into()
+        }
     }
 
-    /// Consumes an array expression, accumulating any statements that are generated.
-    fn consume_array(&mut self, input: ArrayExpression) -> Self::Output {
-        let mut statements = Vec::new();
-
-        // Process the elements, accumulating any statements produced.
-        let elements = input
-            .elements
-            .into_iter()
-            .map(|element| {
-                let (element, mut stmts) = self.consume_expression_and_define(element);
-                statements.append(&mut stmts);
-                element
-            })
-            .collect();
-
-        (ArrayExpression { elements, ..input }.into(), statements)
+    pub(crate) fn consume_ternary_into(&mut self, input: TernaryExpression, out: &mut Vec<Statement>) -> Expression {
+        let cond_expr = self.consume_expression_and_define_into(input.condition, out);
+        let if_true_expr = self.consume_expression_and_define_into(input.if_true, out);
+        let if_false_expr = self.consume_expression_and_define_into(input.if_false, out);
+        TernaryExpression { condition: cond_expr, if_true: if_true_expr, if_false: if_false_expr, ..input }.into()
     }
 
-    /// Consumes a binary expression, accumulating any statements that are generated.
-    fn consume_binary(&mut self, input: BinaryExpression) -> Self::Output {
-        // Reconstruct the lhs of the binary expression.
-        let (left, mut statements) = self.consume_expression_and_define(input.left);
-        // Reconstruct the rhs of the binary expression.
-        let (right, mut right_statements) = self.consume_expression_and_define(input.right);
-        // Accumulate any statements produced.
-        statements.append(&mut right_statements);
-
-        (BinaryExpression { left, right, ..input }.into(), statements)
-    }
-
-    /// Consumes a call expression without visiting the function name, accumulating any statements that are generated.
-    fn consume_call(&mut self, input: CallExpression) -> Self::Output {
-        let mut statements = Vec::new();
-
-        // Process the arguments, accumulating any statements produced.
-        let arguments = input
-            .arguments
-            .into_iter()
-            .map(|argument| {
-                let (argument, mut stmts) = self.consume_expression_and_define(argument);
-                statements.append(&mut stmts);
-                argument
-            })
-            .collect();
-
-        (
-            CallExpression {
-                // Note that we do not rename the function name.
-                arguments,
-                ..input
-            }
-            .into(),
-            statements,
-        )
-    }
-
-    fn consume_dynamic_op(&mut self, input: DynamicOpExpression) -> Self::Output {
-        let mut statements = Vec::new();
-
-        let (target, mut target_stmts) = self.consume_expression_and_define(input.target_program);
-        statements.append(&mut target_stmts);
-
-        let network = input.network.map(|n| {
-            let (n, mut stmts) = self.consume_expression_and_define(n);
-            statements.append(&mut stmts);
-            n
-        });
-
-        let kind = match input.kind {
-            DynamicOpKind::Call { function, arguments } => {
-                let arguments = arguments
-                    .into_iter()
-                    .map(|argument| {
-                        let (argument, mut stmts) = self.consume_expression_and_define(argument);
-                        statements.append(&mut stmts);
-                        argument
-                    })
-                    .collect();
-                DynamicOpKind::Call { function, arguments }
-            }
-            DynamicOpKind::Read { storage } => DynamicOpKind::Read { storage },
-            DynamicOpKind::Op { member, op, arguments } => {
-                let arguments = arguments
-                    .into_iter()
-                    .map(|argument| {
-                        let (argument, mut stmts) = self.consume_expression_and_define(argument);
-                        statements.append(&mut stmts);
-                        argument
-                    })
-                    .collect();
-                DynamicOpKind::Op { member, op, arguments }
-            }
-        };
-
-        (DynamicOpExpression { target_program: target, network, kind, ..input }.into(), statements)
-    }
-
-    /// Consumes a cast expression, accumulating any statements that are generated.
-    fn consume_cast(&mut self, input: CastExpression) -> Self::Output {
-        // Reconstruct the expression being casted.
-        let (expression, statements) = self.consume_expression_and_define(input.expression);
-        (CastExpression { expression, ..input }.into(), statements)
-    }
-
-    /// Consumes a composite initialization expression with renamed variables, accumulating any statements that are generated.
-    ///
-    /// A struct update base (`..base`) is lowered away here: it is evaluated once into a temporary,
-    /// and every field not listed explicitly is copied from it via a member access.
-    fn consume_composite_init(&mut self, input: CompositeExpression) -> Self::Output {
-        let mut statements = Vec::new();
-
+    fn consume_composite_init_into(&mut self, input: CompositeExpression, out: &mut Vec<Statement>) -> Expression {
         let composite_location = input.path.expect_global_location();
         let composite_definition: &Composite = self
             .state
@@ -206,42 +168,32 @@ impl ExpressionConsumer for SsaFormingVisitor<'_> {
             .or_else(|| self.state.symbol_table.lookup_struct(self.program, composite_location))
             .expect("Type checking guarantees this definition exists.");
         let is_record = composite_definition.is_record;
-        // The final member order follows the definition; names are always needed and `Symbol` is `Copy`.
         let definition_member_names: Vec<Symbol> =
             composite_definition.members.iter().map(|member| member.identifier.name).collect();
-        // Field types are only needed to synthesize `..base` copies; clone them only when a base is present.
         let definition_member_types: Vec<(Symbol, Type)> = if input.base.is_some() {
             composite_definition.members.iter().map(|member| (member.identifier.name, member.type_.ty())).collect()
         } else {
             Vec::new()
         };
 
-        // Process the explicitly-listed members, accumulating any statements produced.
         let mut member_map: IndexMap<Symbol, CompositeFieldInitializer> =
             IndexMap::with_capacity(definition_member_names.len());
         for arg in input.members {
-            let (expression, mut stmts) = if let Some(expr) = arg.expression {
-                self.consume_expression_and_define(expr)
+            let expression = if let Some(expr) = arg.expression {
+                self.consume_expression_and_define_into(expr, out)
             } else {
-                self.consume_path(Path::from(arg.identifier).to_local())
+                self.rename_path(Path::from(arg.identifier).to_local())
             };
-            // Accumulate any statements produced.
-            statements.append(&mut stmts);
             member_map.insert(arg.identifier.name, CompositeFieldInitializer { expression: Some(expression), ..arg });
         }
 
-        // If there's a struct update base, evaluate it once and copy any field not listed explicitly from it.
         if let Some(base) = input.base {
-            let (base_expr, mut base_stmts) = self.consume_expression_and_define(*base);
-            statements.append(&mut base_stmts);
-            // Every synthesized `base.field` access reuses the base's node id, which already carries the
-            // composite type, so only the access nodes need fresh types. Keep the base span for diagnostics.
+            let base_expr = self.consume_expression_and_define_into(*base, out);
             let base_span = base_expr.span();
             for (name, member_type) in &definition_member_types {
                 if member_map.contains_key(name) {
                     continue;
                 }
-                // Synthesize `base.name`, registering the access type for later passes.
                 let access_id = self.state.node_builder.next_id();
                 self.state.type_table.insert(access_id, *member_type);
                 let access = MemberAccess {
@@ -250,104 +202,119 @@ impl ExpressionConsumer for SsaFormingVisitor<'_> {
                     span: base_span,
                     id: access_id,
                 };
-                member_map.insert(*name, CompositeFieldInitializer {
-                    identifier: Identifier::new(*name, self.state.node_builder.next_id()),
-                    expression: Some(access.into()),
-                    span: base_span,
-                    id: self.state.node_builder.next_id(),
-                });
+                member_map.insert(
+                    *name,
+                    CompositeFieldInitializer {
+                        identifier: Identifier::new(*name, self.state.node_builder.next_id()),
+                        expression: Some(access.into()),
+                        span: base_span,
+                        id: self.state.node_builder.next_id(),
+                    },
+                );
             }
         }
 
-        // Reorder the members to match that of the composite definition.
         let mut reordered_members = Vec::with_capacity(member_map.len());
-
-        // If we are initializing a record, add the `owner` first.
-        // Note that the `unwrap` is safe, since type checking guarantees that the member exists.
         if is_record {
             reordered_members.push(member_map.shift_remove(&sym::owner).unwrap());
         }
-
-        // For each member of the composite definition, push the corresponding member of the init expression.
         for name in &definition_member_names {
-            // If the member is part of a record and it is `owner` then we have already added it.
             if !(is_record && matches!(*name, sym::owner)) {
-                // Note that the `unwrap` is safe, since type checking guarantees that the member exists.
                 reordered_members.push(member_map.shift_remove(name).unwrap());
             }
         }
 
-        (CompositeExpression { members: reordered_members, base: None, ..input }.into(), statements)
+        CompositeExpression { members: reordered_members, base: None, ..input }.into()
+    }
+}
+
+impl ExpressionConsumer for SsaFormingVisitor<'_> {
+    type Output = (Expression, Vec<Statement>);
+
+    fn consume_array_access(&mut self, input: ArrayAccess) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(ArrayAccess { ..input }.into(), &mut out);
+        (expr, out)
     }
 
-    /// Retrieve the new name for this `Identifier`.
-    ///
-    /// Note that this shouldn't be used for `Identifier`s on the lhs of definitions or
-    /// assignments.
+    fn consume_member_access(&mut self, input: MemberAccess) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(MemberAccess { ..input }.into(), &mut out);
+        (expr, out)
+    }
+
+    fn consume_tuple_access(&mut self, input: TupleAccess) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(TupleAccess { ..input }.into(), &mut out);
+        (expr, out)
+    }
+
+    fn consume_array(&mut self, input: ArrayExpression) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(ArrayExpression { ..input }.into(), &mut out);
+        (expr, out)
+    }
+
+    fn consume_binary(&mut self, input: BinaryExpression) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(BinaryExpression { ..input }.into(), &mut out);
+        (expr, out)
+    }
+
+    fn consume_call(&mut self, input: CallExpression) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(CallExpression { ..input }.into(), &mut out);
+        (expr, out)
+    }
+
+    fn consume_dynamic_op(&mut self, input: DynamicOpExpression) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(DynamicOpExpression { ..input }.into(), &mut out);
+        (expr, out)
+    }
+
+    fn consume_cast(&mut self, input: CastExpression) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(CastExpression { ..input }.into(), &mut out);
+        (expr, out)
+    }
+
+    fn consume_composite_init(&mut self, input: CompositeExpression) -> Self::Output {
+        let mut out = Vec::new();
+        let expr = self.consume_composite_init_into(input, &mut out);
+        (expr, out)
+    }
+
     fn consume_path(&mut self, path: Path) -> Self::Output {
-        if let Some(name) = path.try_local_symbol() {
-            // If lookup fails, then we didn't rename it.
-            let name = *self.rename_table.lookup(name).unwrap_or(&name);
-            (path.with_updated_last_symbol(name).into(), Default::default())
-        } else {
-            (path.into(), Default::default())
-        }
+        (self.rename_path(path), Default::default())
     }
 
-    /// Consumes and returns the literal without making any modifications.
     fn consume_literal(&mut self, input: Literal) -> Self::Output {
         (input.into(), Default::default())
     }
 
     fn consume_repeat(&mut self, input: RepeatExpression) -> Self::Output {
-        let (expr, statements) = self.consume_expression_and_define(input.expr);
-
-        // By now, the repeat count should be a literal. So we just ignore it. There is no need to SSA it.
-        (RepeatExpression { expr, ..input }.into(), statements)
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(RepeatExpression { ..input }.into(), &mut out);
+        (expr, out)
     }
 
-    /// Consumes a ternary expression, accumulating any statements that are generated.
     fn consume_ternary(&mut self, input: TernaryExpression) -> Self::Output {
-        // Reconstruct the condition of the ternary expression.
-        let (cond_expr, mut statements) = self.consume_expression_and_define(input.condition);
-        // Reconstruct the if-true case of the ternary expression.
-        let (if_true_expr, if_true_statements) = self.consume_expression_and_define(input.if_true);
-        // Reconstruct the if-false case of the ternary expression.
-        let (if_false_expr, if_false_statements) = self.consume_expression_and_define(input.if_false);
-
-        // Accumulate any statements produced.
-        statements.extend(if_true_statements);
-        statements.extend(if_false_statements);
-
-        (
-            TernaryExpression { condition: cond_expr, if_true: if_true_expr, if_false: if_false_expr, ..input }.into(),
-            statements,
-        )
+        let mut out = Vec::new();
+        let expr = self.consume_ternary_into(input, &mut out);
+        (expr, out)
     }
 
-    /// Consumes a tuple expression, accumulating any statements that are generated
     fn consume_tuple(&mut self, input: TupleExpression) -> Self::Output {
-        let mut statements = Vec::new();
-
-        // Process the elements, accumulating any statements produced.
-        let elements = input
-            .elements
-            .into_iter()
-            .map(|element| {
-                let (element, mut stmts) = self.consume_expression_and_define(element);
-                statements.append(&mut stmts);
-                element
-            })
-            .collect();
-
-        (TupleExpression { elements, ..input }.into(), statements)
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(TupleExpression { ..input }.into(), &mut out);
+        (expr, out)
     }
 
-    /// Consumes a unary expression, accumulating any statements that are generated.
     fn consume_unary(&mut self, input: UnaryExpression) -> Self::Output {
-        // Reconstruct the operand of the unary expression.
-        let (receiver, statements) = self.consume_expression_and_define(input.receiver);
-        (UnaryExpression { receiver, ..input }.into(), statements)
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(UnaryExpression { ..input }.into(), &mut out);
+        (expr, out)
     }
 
     fn consume_unit(&mut self, input: UnitExpression) -> Self::Output {
@@ -355,22 +322,9 @@ impl ExpressionConsumer for SsaFormingVisitor<'_> {
     }
 
     fn consume_intrinsic(&mut self, input: leo_ast::IntrinsicExpression) -> Self::Output {
-        let mut statements = Vec::new();
-        let expr = IntrinsicExpression {
-            arguments: input
-                .arguments
-                .into_iter()
-                .map(|arg| {
-                    let (arg, mut stmts) = self.consume_expression_and_define(arg);
-                    statements.append(&mut stmts);
-                    arg
-                })
-                .collect(),
-            ..input
-        }
-        .into();
-
-        (expr, statements)
+        let mut out = Vec::new();
+        let expr = self.consume_expression_into(leo_ast::IntrinsicExpression { ..input }.into(), &mut out);
+        (expr, out)
     }
 
     fn consume_async(&mut self, input: leo_ast::AsyncExpression) -> Self::Output {

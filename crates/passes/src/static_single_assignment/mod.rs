@@ -82,7 +82,7 @@ impl Pass for SsaForming {
         let ast = std::mem::take(&mut state.ast);
         let mut visitor = SsaFormingVisitor {
             state,
-            rename_table: RenameTable::new(None),
+            rename_table: RenameTable::new(),
             program: Symbol::intern(""),
             rename_defs: input.rename_defs,
         };
