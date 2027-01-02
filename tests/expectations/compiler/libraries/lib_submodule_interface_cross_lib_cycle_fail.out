@@ -9,14 +9,3 @@
    │     
    │     Help: Make sure the interface is defined in the current program or an imported program.
 ───╯
-[ECHI03712000] Error: interface `lib_a/lib_b::sub::Middle` not found
-   ╭─[ compiler-test:1:1 ]
-   │
- 1 │ ╭─▶ export interface Top : lib_b::sub::Middle {
-   ┆ ┆   
- 3 │ ├─▶ }
-   │ │       
-   │ ╰─────── here
-   │     
-   │     Help: Make sure the interface is defined in the current program or an imported program.
-───╯

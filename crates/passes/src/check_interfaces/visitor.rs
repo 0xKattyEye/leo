@@ -17,23 +17,8 @@
 use crate::CompilerState;
 
 use leo_ast::{
-    AstVisitor,
-    Composite,
-    CompositeType,
-    Function,
-    FunctionPrototype,
-    Interface,
-    Library,
-    Location,
-    MappingPrototype,
-    Member,
-    Program,
-    ProgramScope,
-    RecordPrototype,
-    StorageVariablePrototype,
-    TypeKind,
-    UnitVisitor,
-    Variant,
+    AstVisitor, Composite, CompositeType, Function, FunctionPrototype, Interface, Library, Location, MappingPrototype,
+    Member, Module, Program, ProgramScope, RecordPrototype, StorageVariablePrototype, TypeKind, UnitVisitor, Variant,
 };
 use leo_errors::{Color, Label};
 use leo_span::{Span, Symbol, sym};
@@ -44,6 +29,7 @@ use leo_ast::common::{DiGraph, DiGraphError};
 /// A flattened interface with all inherited members collected.
 #[derive(Clone, Debug)]
 struct FlattenedInterface {
+    name: Symbol,
     functions: Vec<(Symbol, FunctionPrototype)>,
     /// Prototype record entries keyed by their fully-qualified location in the defining interface's program.
     /// May contain alias entries for same-named records inherited from parent interfaces.
@@ -58,6 +44,9 @@ pub struct CheckInterfacesVisitor<'a> {
     current_unit: Symbol,
     /// Cache of flattened interfaces (with all inherited members).
     flattened_interfaces: IndexMap<Location, FlattenedInterface>,
+    /// Interfaces that already failed flattening (prevents duplicate cascaded errors and
+    /// exponential re-traversal on deep inheritance chains).
+    failed_interfaces: IndexSet<Location>,
     /// Interface inheritance graph — used for cycle detection and ancestor lookup.
     inheritance_graph: DiGraph<Location>,
 }
@@ -68,17 +57,21 @@ impl<'a> CheckInterfacesVisitor<'a> {
             state,
             current_unit: Symbol::intern(""),
             flattened_interfaces: IndexMap::new(),
+            failed_interfaces: IndexSet::new(),
             inheritance_graph: DiGraph::default(),
         }
     }
 
-    /// Flatten an interface by collecting all inherited members.
+    /// Flatten an interface by recursively flattening its direct parents and merging members.
     ///
-    /// Detects conflicts during flattening. Cycles have already been detected by
-    /// `build_inheritance_graph` + `post_order` before this is called (including for
-    /// module-level interfaces, which are seeded into the graph from the program's
-    /// `parents` list).
+    /// Detects conflicts during flattening and caches both successes and failures so each
+    /// interface is flattened at most once (avoiding exponential re-traversal and duplicate
+    /// diagnostics on deep inheritance hierarchies). Cycles have already been detected by
+    /// `build_inheritance_graph` + `post_order` before this is called.
     fn flatten_interface(&mut self, location: &Location, location_span: Span) -> Option<FlattenedInterface> {
+        if self.failed_interfaces.contains(location) {
+            return None;
+        }
         // Check cache first.
         if let Some(flattened) = self.flattened_interfaces.get(location) {
             return Some(flattened.clone());
@@ -86,11 +79,13 @@ impl<'a> CheckInterfacesVisitor<'a> {
 
         let Some(interface) = self.state.symbol_table.lookup_interface(self.current_unit, location) else {
             self.state.handler.emit_err(crate::errors::check_interfaces::interface_not_found(location, location_span));
+            self.failed_interfaces.insert(location.clone());
             return None;
         };
 
         let interface_name = interface.identifier.name;
         let interface_span = interface.span;
+        let parents = interface.parents.clone();
 
         // Start with the interface's own members.
         // The prototype record location includes any module prefix from the interface's own location
@@ -101,6 +96,7 @@ impl<'a> CheckInterfacesVisitor<'a> {
         assert!(!location.path.is_empty(), "interface location must have a non-empty path");
         let interface_module = &location.path[..location.path.len() - 1];
         let mut flattened = FlattenedInterface {
+            name: interface_name,
             functions: interface.functions.clone(),
             records: interface
                 .records
@@ -116,34 +112,30 @@ impl<'a> CheckInterfacesVisitor<'a> {
         };
         // `interface` borrow ends here (NLL).
 
-        // Merge members from all ancestor interfaces (supports multiple inheritance).
+        // Merge members from direct parent interfaces (supports multiple inheritance).
         //
-        // `build_inheritance_graph` populates the inheritance graph with every reachable
-        // interface — including module-level ones seeded from the program's `parents` list.
-        // `transitive_closure` therefore returns the correct ancestor set for both top-level
-        // and module-level interfaces.
+        // Recursing on direct parents rather than `transitive_closure` keeps flattening
+        // linear in the size of the inheritance DAG (each interface is flattened and merged
+        // at most once) and attributes conflicts accurately to the conflicting parent interface.
         //
         // Cycle freedom is guaranteed: `build_inheritance_graph` detects cycles and reports
-        // errors before `flatten_interface` is ever called on a cyclic interface. The caller
-        // (`check_program_implements_interface`) always invokes `flatten_interface` after the
-        // graph has been fully built and validated, so no self-cycles can appear in
-        // `all_ancestors`.
-        let all_ancestors = self.inheritance_graph.transitive_closure(location);
-
-        for ancestor_location in &all_ancestors {
-            let Some(ancestor_interface) =
-                self.state.symbol_table.lookup_interface(self.current_unit, ancestor_location)
-            else {
+        // errors before `flatten_interface` is ever called.
+        for (parent_span, parent_type) in &parents {
+            let TypeKind::Composite(CompositeType { path: parent_path, .. }) = parent_type else {
                 self.state
                     .handler
-                    .emit_err(crate::errors::check_interfaces::interface_not_found(ancestor_location, interface_span));
+                    .emit_err(crate::errors::check_interfaces::not_an_interface(parent_type, *parent_span));
+                self.failed_interfaces.insert(location.clone());
                 return None;
             };
+            let ancestor_location =
+                parent_path.try_global_location().expect("Locations should have been resolved by now");
 
-            let parent_interface_name = ancestor_interface.identifier.name;
-            let parent_interface_span = ancestor_interface.identifier.span;
-
-            let parent_flattened = self.flatten_interface(ancestor_location, parent_interface_span)?;
+            let Some(parent_flattened) = self.flatten_interface(ancestor_location, interface_span) else {
+                self.failed_interfaces.insert(location.clone());
+                return None;
+            };
+            let parent_interface_name = parent_flattened.name;
 
             // Build the set of prototype record locations across both child and parent.
             let inheritance_prototype_locations: IndexSet<Location> =
@@ -160,6 +152,7 @@ impl<'a> CheckInterfacesVisitor<'a> {
                             parent_interface_name,
                             interface_span,
                         ));
+                        self.failed_interfaces.insert(location.clone());
                         return None;
                     }
                     // Compatible - no action needed, child's version takes precedence.
@@ -208,6 +201,7 @@ impl<'a> CheckInterfacesVisitor<'a> {
                                             Label::new(interface_span).with_message("conflict detected here"),
                                         ]),
                                     );
+                                    self.failed_interfaces.insert(location.clone());
                                     return None;
                                 }
                                 Some(cm)
@@ -232,6 +226,7 @@ impl<'a> CheckInterfacesVisitor<'a> {
                                             Label::new(interface_span).with_message("conflict detected here"),
                                         ]),
                                     );
+                                    self.failed_interfaces.insert(location.clone());
                                     return None;
                                 }
                                 _ => {} // Field matches, continue checking.
@@ -263,6 +258,7 @@ impl<'a> CheckInterfacesVisitor<'a> {
                             parent_interface_name,
                             interface_span,
                         ));
+                        self.failed_interfaces.insert(location.clone());
                         return None;
                     }
                     // Compatible - no action needed, child's version takes precedence.
@@ -285,6 +281,7 @@ impl<'a> CheckInterfacesVisitor<'a> {
                             parent_interface_name,
                             interface_span,
                         ));
+                        self.failed_interfaces.insert(location.clone());
                         return None;
                     }
                     // Compatible - no action needed, child's version takes precedence.
@@ -488,6 +485,9 @@ impl<'a> CheckInterfacesVisitor<'a> {
         b: &FunctionPrototype,
         prototype_record_locations: &IndexSet<Location>,
     ) -> bool {
+        // Variant must match exactly (e.g., `view fn` cannot override entry-point `fn`).
+        a.variant == b.variant &&
+
         // Input parameters must match exactly.
         a.input.len() == b.input.len() &&
         a.input.iter().zip(b.input.iter()).all(|(input_a, input_b)| {
@@ -821,8 +821,7 @@ impl UnitVisitor for CheckInterfacesVisitor<'_> {
         // Visit stubs first so that library interface caches are fully populated
         // before check_program_implements_interface runs in visit_program_scope.
         input.stubs.values().for_each(|stub| self.visit_stub(stub));
-        input.modules.values().for_each(|module| self.visit_module(module));
-        input.program_scopes.values().for_each(|scope| self.visit_program_scope(scope));
+        input.program_scopes.values().for_each(|scope| self.visit_program_scope_with_modules(scope, &input.modules));
     }
 
     fn visit_library(&mut self, input: &Library) {
@@ -870,13 +869,26 @@ impl UnitVisitor for CheckInterfacesVisitor<'_> {
     }
 
     fn visit_program_scope(&mut self, input: &ProgramScope) {
+        self.visit_program_scope_with_modules(input, &IndexMap::new());
+    }
+}
+
+impl CheckInterfacesVisitor<'_> {
+    fn visit_program_scope_with_modules(&mut self, input: &ProgramScope, modules: &IndexMap<Vec<Symbol>, Module>) {
         self.current_unit = input.program_id.as_symbol();
         // Reset the inheritance graph for this new scope.
         self.inheritance_graph = DiGraph::default();
 
-        // Program-scope interfaces are always at the top level (no module prefix).
-        let prefixed: Vec<(Vec<Symbol>, Interface)> =
-            input.interfaces.iter().map(|(_, i)| (vec![], i.clone())).collect();
+        // Collect submodule and program-scope interfaces with their module-path prefix
+        // so submodule interfaces receive the same cycle, duplicate, prototype, and
+        // inheritance checks as top-level and library interfaces. Ordering submodules
+        // before root interfaces preserves deterministic traversal order when `build_inheritance_graph`
+        // pops from its worklist.
+        let mut prefixed: Vec<(Vec<Symbol>, Interface)> = Vec::new();
+        for module in modules.values() {
+            prefixed.extend(module.interfaces.iter().map(|(_, i)| (module.path.clone(), i.clone())));
+        }
+        prefixed.extend(input.interfaces.iter().map(|(_, i)| (vec![], i.clone())));
 
         // Also seed from parent interfaces implemented by this program scope so that cross-program
         // cycles involving those interfaces are detected during BFS.
@@ -904,14 +916,15 @@ impl UnitVisitor for CheckInterfacesVisitor<'_> {
 
         // Reject duplicate member names within a single interface before flattening,
         // so inheritance errors aren't cascaded from an already-malformed interface.
-        self.check_intra_interface_duplicates(input.interfaces.iter().map(|(_, i)| i));
+        self.check_intra_interface_duplicates(prefixed.iter().map(|(_, i)| i));
 
         // Validate record prototypes (e.g. owner must be address).
-        self.validate_record_prototypes(input.interfaces.iter().map(|(_, i)| i));
+        self.validate_record_prototypes(prefixed.iter().map(|(_, i)| i));
 
-        // Flatten all interfaces in this program scope.
-        for (_, interface) in &input.interfaces {
-            let location = Location::new(self.current_unit, vec![interface.identifier.name]);
+        // Flatten all interfaces in this program and its submodules.
+        for (prefix, interface) in &prefixed {
+            let path: Vec<Symbol> = prefix.iter().cloned().chain(std::iter::once(interface.identifier.name)).collect();
+            let location = Location::new(self.current_unit, path);
             // This will validate inheritance and cache the result.
             self.flatten_interface(&location, interface.identifier.span);
         }

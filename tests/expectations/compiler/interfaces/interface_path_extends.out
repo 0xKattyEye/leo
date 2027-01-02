@@ -33,14 +33,3 @@ Note: Treating dependencies as Aleo produces different results:
    │     
    │     Help: Make sure the interface is defined in the current program or an imported program.
 ───╯
-[ECHI03712000] Error: interface `lib.aleo/Base` not found
-   ╭─[ compiler-test:4:1 ]
-   │
- 4 │ ╭─▶ export interface Extended: lib.aleo::Base {
-   ┆ ┆   
- 6 │ ├─▶ }
-   │ │       
-   │ ╰─────── here
-   │     
-   │     Help: Make sure the interface is defined in the current program or an imported program.
-───╯
