@@ -65,3 +65,74 @@ pub(crate) fn failed_path(path: impl Display, err: impl Display) -> Backtraced {
     Backtraced::error(CODE_PREFIX, CODE_MASK + 16, format!("cannot find path `{path}`: {err}"))
         .with_help("Verify the path exists and is accessible from the current working directory.")
 }
+
+pub(crate) fn finalize_exceeds_max_positions(
+    program: impl Display,
+    function: impl Display,
+    count: usize,
+    max_positions: usize,
+    span: Span,
+) -> Formatted {
+    Formatted::error(
+        CODE_PREFIX,
+        CODE_MASK + 20,
+        format!(
+            "`finalize` block for `{program}/{function}` exceeds the Aleo bytecode limit of {max_positions} positions (found {count})"
+        ),
+        span,
+    )
+    .with_help("Reduce the number of branches, loops, or statements in the `final` block.")
+}
+
+pub(crate) fn finalize_exceeds_max_calls(
+    program: impl Display,
+    function: impl Display,
+    count: usize,
+    max_calls: usize,
+    span: Span,
+) -> Formatted {
+    Formatted::error(
+        CODE_PREFIX,
+        CODE_MASK + 21,
+        format!(
+            "`finalize` block for `{program}/{function}` exceeds the Aleo bytecode limit of {max_calls} calls (found {count})"
+        ),
+        span,
+    )
+    .with_help("Reduce the number of `view` or dynamic calls inside the `final` block.")
+}
+
+pub(crate) fn block_exceeds_max_positions(
+    program: impl Display,
+    function: impl Display,
+    count: usize,
+    max_positions: usize,
+    span: Span,
+) -> Formatted {
+    Formatted::error(
+        CODE_PREFIX,
+        CODE_MASK + 22,
+        format!(
+            "`view` function `{program}/{function}` exceeds the Aleo bytecode limit of {max_positions} positions (found {count})"
+        ),
+        span,
+    )
+    .with_help("Reduce the number of branches, loops, or statements in the `view` function.")
+}
+
+pub(crate) fn constructor_exceeds_max_positions(
+    program: impl Display,
+    count: usize,
+    max_positions: usize,
+    span: Span,
+) -> Formatted {
+    Formatted::error(
+        CODE_PREFIX,
+        CODE_MASK + 23,
+        format!(
+            "`constructor` for `{program}` exceeds the Aleo bytecode limit of {max_positions} positions (found {count})"
+        ),
+        span,
+    )
+    .with_help("Reduce the number of branches, loops, or statements in the `constructor`.")
+}

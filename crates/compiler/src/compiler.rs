@@ -21,34 +21,17 @@
 use crate::{CompilerOptions, errors};
 
 use leo_ast::{
-    AleoProgram,
-    FunctionStub,
-    Identifier,
-    Library,
-    NetworkName,
-    NodeBuilder,
-    ProgramId,
-    Stub,
-    TypeInterner,
+    AleoProgram, FunctionStub, Identifier, Library, NetworkName, NodeBuilder, ProgramId, Stub, TypeInterner,
 };
 pub use leo_ast::{Ast, DiGraph, Program};
 use leo_errors::{Handler, Result};
 use leo_package::{
-    CompilationUnit,
-    Dependency,
-    Location,
-    MANIFEST_FILENAME,
-    Manifest,
-    PackageKind,
-    ProgramData,
-    bare_unit_name,
+    CompilationUnit, Dependency, Location, MANIFEST_FILENAME, Manifest, PackageKind, ProgramData, bare_unit_name,
     resolve_workspace_dependency,
 };
 use leo_passes::*;
 use leo_span::{
-    Span,
-    Symbol,
-    create_session_if_not_set_then,
+    Span, Symbol, create_session_if_not_set_then,
     file_source::{DiskFileSource, FileSource},
     source_map::FileName,
     with_session_globals,
@@ -595,6 +578,11 @@ impl Compiler {
         let generated = self.do_pass::<CodeGenerating>(())?;
         // Run peephole optimization and serialize to bytecode.
         let bytecodes = self.do_pass::<PeepholeOptimizing>(generated)?;
+
+        // Validate post-peephole bytecode blocks against snarkVM structural limits
+        // (MAX_POSITIONS for finalize/view/constructor blocks, MAX_CALLS for finalize blocks).
+        crate::bytecode_limits::validate_compiled_bytecodes(&bytecodes, &self.state.ast, &self.state.handler);
+        self.state.handler.last_err()?;
 
         // Build the primary compiled program.
         let primary = CompiledProgram {
@@ -1304,16 +1292,19 @@ fn extract_program_interface_stub(_program_name: Symbol, program: &Program) -> S
         .functions
         .iter()
         .map(|(sym, func)| {
-            (*sym, FunctionStub {
-                annotations: func.annotations.clone(),
-                variant: func.variant,
-                identifier: func.identifier,
-                input: func.input.clone(),
-                output: func.output.clone(),
-                output_type: func.output_type.clone(),
-                span: func.span,
-                id: func.id,
-            })
+            (
+                *sym,
+                FunctionStub {
+                    annotations: func.annotations.clone(),
+                    variant: func.variant,
+                    identifier: func.identifier,
+                    input: func.input.clone(),
+                    output: func.output.clone(),
+                    output_type: func.output_type.clone(),
+                    span: func.span,
+                    id: func.id,
+                },
+            )
         })
         .collect();
 

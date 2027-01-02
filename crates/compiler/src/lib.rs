@@ -19,6 +19,7 @@
 #![allow(clippy::upper_case_acronyms)]
 #![doc = include_str!("../README.md")]
 
+mod bytecode_limits;
 mod compiler;
 pub use compiler::*;
 
